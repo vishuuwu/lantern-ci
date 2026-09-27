@@ -416,6 +416,9 @@ func newServer(web string) *server {
 	mkRun("lnt-notetaker-0d9a4be1", "lighthouse-notetaker", "Gitleaks", "ci.yml", "done", 25*m, 25*m-4*sec, 24*m+18*sec, &zero, false, "")
 	mkRun("lnt-billy-3fa2c1d0", "billy", "verify", "v2-verify.yml", "busy", 6*m, 6*m-11*sec, 0, nil, false, "")
 	mkRun("lnt-billy-81c0e5aa", "billy", "", "", "failed", 40*m, 0, 39*m, &sixtyFive, true, "dockerd failed to start within 60s")
+	mkRun("lnt-lighthouseos-ddfc698b", "lighthouseos", "", "", "failed", 5*m, 0, 3*m, &sixtyFive, true,
+		"starting container: Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: failed to pre-register with sysbox-fs: rpc error: code = Internal desc = Initialization error for container-id 4b81e8e47538b2374e1c664eba07070743e9147d4827bfabfeff620e885ee84c: unknown")
+	mkRun("lnt-lighthouseos-7a02c4e9", "lighthouseos", "", "", "failed", 8*m, 0, 7*m, &sixtyFive, true, "starting container: OCI runtime create failed")
 	mkRun("lnt-billy-2d7f0b11", "billy", "migration-integrity", "migration-integrity.yml", "done", 55*m, 55*m-6*sec, 49*m, &zero, false, "")
 	// GitHub's verdicts. Mypy failed its checks although the runner exited
 	// cleanly; the infra failure never got a job, so it has none.
@@ -443,6 +446,29 @@ func newServer(web string) *server {
 	ev(3*time.Hour, "lighthouse-notetaker", core.EventNormal, "CanaryPassed", "First job on Lantern passed. Canary check complete.")
 	ev(3*time.Hour+29*m, "lighthouse-notetaker", core.EventNormal, "Registered", "Registered runner set billy-ci with GitHub.")
 	ev(5*time.Hour, "", core.EventNormal, "Started", "lanternd 0.1.0-dev started")
+
+	// lighthouseos: a runtime that cannot start containers. Long unbreakable
+	// container IDs and error chains, repeated failures (collapsed into one
+	// row by the console), a breaker, and enough history for "Show more".
+	const cid = "4b81e8e47538b2374e1c664eba07070743e9147d4827bfabfeff620e885ee84c"
+	sysboxErr := func(runner string) string {
+		return "runner " + runner + ": starting container: start runner " + runner + ": Error response from daemon: " +
+			"failed to create task for container: failed to create shim task: OCI runtime create failed: " +
+			"failed to pre-register with sysbox-fs: failed to register container with sysbox-fs: " +
+			"rpc error: code = Internal desc = Initialization error for container-id " + cid + ": unknown"
+	}
+	ev(2*m, "lighthouseos", core.EventWarning, "BreakerOpened", "3 infrastructure failures in 10m; new runners paused until "+now.Add(8*m).Format("15:04")+". Last: "+sysboxErr("lnt-lighthouseos-ddfc698b"))
+	for i := 3; i <= 5; i++ { // identical, consecutive: shown once as ×3
+		ev(time.Duration(i)*m, "lighthouseos", core.EventWarning, "RunnerFailed", sysboxErr("lnt-lighthouseos-ddfc698b"))
+	}
+	ev(6*m, "lighthouseos", core.EventNormal, "RunnerCreated", "created runner lnt-lighthouseos-ddfc698b (container "+cid+")")
+	ev(7*m, "lighthouseos", core.EventWarning, "RunnerFailed", sysboxErr("lnt-lighthouseos-7a02c4e9"))
+	ev(8*m, "lighthouseos", core.EventWarning, "ContainerRemoveFailed", "removing "+cid+cid[:32]+": context deadline exceeded")
+	ev(9*m, "lighthouseos", core.EventNormal, "PhaseChanged", "Pending → Degraded")
+	for i := 0; i < 24; i++ {
+		ev(time.Duration(15+i*7)*m, "lighthouseos", core.EventNormal, "JobCompleted",
+			fmt.Sprintf("job %q finished on lnt-lighthouseos-%08x in %dm %02ds", []string{"build", "unit-tests", "lint", "e2e"}[i%4], 0x1f00a3c+i*7919, 3+i%5, (i*17)%60))
+	}
 
 	s.status = core.SystemStatus{
 		Version: "0.1.0-dev", StartedAt: now.Add(-5 * time.Hour), Runtime: "runc (privileged dind)",

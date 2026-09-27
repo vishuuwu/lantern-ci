@@ -5,7 +5,7 @@ import { renderChecks } from '../lib/checks.js';
 import { createJobSelector, newJobsCard, summaryParts } from '../lib/jobs.js';
 import { between, bytes, clock, duration, expiry, parseTime, relative, workflowFile } from '../lib/format.js';
 import { announce, banner, busy, confirmDialog, errorState, jobCounts, jobResultPill, loading, phasePill, pill, tokenNeedsYou } from '../lib/ui.js';
-import { eventsList } from './overview.js';
+import { eventsSection, preview } from '../lib/events.js';
 
 const TABS = [
   ['runs', 'Runs'],
@@ -141,20 +141,28 @@ export async function mount(root, ctx) {
   }
 
   let panelSeq = 0;
+  // The Events card is built once and kept across polls and tab switches,
+  // so its filter, page size and open details survive a refresh.
+  const events = eventsSection((limit) => api.repoEvents(name, limit));
+  const runsTop = h('div');
   async function drawPanel() {
     const my = ++panelSeq;
     if (tab === 'runs') {
-      if (!panel.firstChild || panel.dataset.tab !== 'runs') replace(panel, loading('Loading runs'));
+      if (panel.dataset.tab !== 'runs' || !runsTop.isConnected) {
+        replace(runsTop, loading('Loading runs'));
+        replace(panel, h('div.stack.s24', runsTop, events.el));
+      }
       panel.dataset.tab = 'runs';
+      events.refresh();
       try {
-        const [runners, events, status] = await Promise.all([
-          api.repoRunners(name, 50), api.repoEvents(name, 10).catch(() => []), api.status().catch(() => null),
+        const [runners, status] = await Promise.all([
+          api.repoRunners(name, 50), api.status().catch(() => null),
         ]);
         if (my !== panelSeq) return;
-        replace(panel, runsPanel(runners || [], events || [], status));
+        replace(runsTop, runsPanel(runners || [], status));
       } catch (ex) {
         if (my !== panelSeq || ex.status === 401) return;
-        replace(panel, errorState(ex, drawPanel));
+        replace(runsTop, errorState(ex, drawPanel));
       }
       return;
     }
@@ -164,13 +172,15 @@ export async function mount(root, ctx) {
     if (tab === 'settings') replace(panel, settingsPanel());
   }
 
-  function runsPanel(runners, events, status) {
+  function runsPanel(runners, status) {
     const cacheBytes = status && status.cache ? status.cache[name] || 0 : null;
     const cacheOn = repo.spec?.cache?.enabled !== false;
     const table = runners.length
-      ? h('div.card.tight', h('div.table-wrap', h('table.t.stackable',
-        h('thead', h('tr', ['Job', 'Workflow', 'Runner', 'Waited', 'Took', 'Result'].map((t) => h('th', { scope: 'col', text: t })))),
-        h('tbody', runners.map(runRow)))))
+      ? h('div.card.table-card',
+        h('div.card-head', h('h2.title-md', { text: 'Runs' }), h('span.help', { text: `Latest ${runners.length}` })),
+        h('div.table-wrap', h('table.t.stackable',
+          h('thead', h('tr', ['Job', 'Workflow', 'Runner', 'Waited', 'Took', 'Result'].map((t) => h('th', { scope: 'col', text: t })))),
+          h('tbody', runners.map(runRow)))))
       : h('div.card.state',
         h('h2.title-md', { text: 'No runs yet' }),
         h('p', { text: repo.spec?.suspend ? 'This repository is paused. Resume it to accept jobs.' : 'Push a commit or re-run a workflow on GitHub to see the first job land here.' }));
@@ -179,10 +189,7 @@ export async function mount(root, ctx) {
         h('div.fcard.f-sage.mid',
           h('span.caption.soft', { text: 'Warm cache' }),
           h('span.big.num', { text: cacheOn ? (cacheBytes !== null ? bytes(cacheBytes, 0) : 'On') : 'Off' }),
-          h('span.body-sm.soft', { text: cacheOn ? 'Repeat runs skip Docker layer rebuilds and package downloads.' : 'Every job starts cold.' })),
-        h('div.card.stack',
-          h('h3.title-sm', { text: 'Events' }),
-          events.length ? eventsList(events, false) : h('p.body-sm.muted', { text: 'No events yet.' }))));
+          h('span.body-sm.soft', { text: cacheOn ? 'Repeat runs skip Docker layer rebuilds and package downloads.' : 'Every job starts cold.' }))));
   }
 
   function jobsPanel() {
@@ -370,7 +377,7 @@ function runRow(r) {
   }
   return h('tr',
     h('td.first', h('b', { text: r.jobName || (r.state === 'idle' || r.state === 'starting' ? 'No job yet' : '—') }),
-      r.reason && r.state === 'failed' ? h('span.help', { text: r.reason }) : null),
+      r.reason && r.state === 'failed' ? h('span.help.run-reason', { title: r.reason, text: preview(r.reason) || r.reason }) : null),
     h('td', { 'data-label': 'Workflow', text: workflowFile(r.workflowRef) || '—' }),
     h('td.mono', { 'data-label': 'Runner', text: r.id }),
     h('td.num', { 'data-label': 'Waited', text: waited === null ? '—' : duration(waited) }),

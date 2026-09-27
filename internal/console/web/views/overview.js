@@ -2,16 +2,18 @@ import { h, replace, setWidth } from '../lib/dom.js';
 import { api } from '../lib/api.js';
 import { bytes, clock, daysUntil, expiry, gib, parseTime, plural, relative } from '../lib/format.js';
 import { emptyState, errorState, jobCounts, loading, phaseInfo, phasePill, pill, tokenNeedsYou } from '../lib/ui.js';
+import { eventRows, group } from '../lib/events.js';
 
 export async function mount(root, ctx) {
   const page = h('div.page');
   replace(root, page);
   page.appendChild(loading('Loading overview'));
   let failed = false;
+  const expanded = new Set(); // open event details, kept across polls
 
   async function load() {
     const [status, repos, events] = await Promise.all([
-      api.status(), api.repositories(), api.events(5).catch(() => []),
+      api.status(), api.repositories(), api.events(10).catch(() => []),
     ]);
     failed = false;
     draw(status, repos || [], events || []);
@@ -84,13 +86,16 @@ export async function mount(root, ctx) {
         'Paste a GitHub link and an access token. Lantern checks the token, reads your workflows and lets you pick the jobs to run here.',
         h('a.btn.btn-primary', { href: '/repos/new', text: 'Add repository' }));
 
-    const side = h('div.card.stack',
-      h('h2.title-md', { text: 'Needs you' }),
-      needs.length ? needs : h('p.body-sm.muted', { text: 'Nothing needs you right now.' }),
-      warnings.length ? h('div.stack.s8', warnings.map((w) => h('div.card-cream.body-sm', { text: w }))) : null,
-      h('h2.title-sm', { text: 'Recent activity' }),
-      events.length ? eventsList(events) : h('p.body-sm.muted', { text: 'No events yet.' }),
-      h('a.btn.btn-text.btn-sm', { href: '/runners', text: 'See all runners' }));
+    const groups = group(events).slice(0, 6);
+    const side = h('div.stack.s16',
+      h('div.card.stack',
+        h('h2.title-md', { text: 'Needs you' }),
+        needs.length ? needs : h('p.body-sm.muted', { text: 'Nothing needs you right now.' }),
+        warnings.length ? h('div.stack.s8', warnings.map((w) => h('div.card-cream.body-sm', { text: w }))) : null,
+        h('a.btn.btn-text.btn-sm', { href: '/runners', text: 'See all runners' })),
+      h('section.card.stack.s16.ev-card', { 'aria-labelledby': 'activity-h' },
+        h('h2.title-md', { id: 'activity-h', text: 'Recent activity' }),
+        groups.length ? eventRows(groups, { showRepo: true, expanded }) : h('p.body-sm.muted.ev-empty', { text: 'No events yet.' })));
 
     replace(page,
       h('div.page-head',
@@ -185,10 +190,4 @@ function brick(title, body, action, href) {
     h('h3.title-sm', { text: title }),
     h('p.body-sm', { text: body }),
     h('a.btn.btn-on-color.btn-sm', { href, text: action }));
-}
-
-export function eventsList(events, showRepo = true) {
-  return h('div.events', events.map((e) => h('div',
-    h('time', { datetime: e.time, text: clock(e.time) }),
-    h('span', showRepo && e.repo ? `${e.repo} · ` : '', e.message || e.reason))));
 }
