@@ -13,7 +13,27 @@ runners work without changes.
 | actions/runner 2.337.0 | GitHub release tarball, sha256-verified | `ARG RUNNER_VERSION`, `RUNNER_SHA256`, `RUNNER_SHA256_ARM64` |
 | Docker CE engine, CLI, containerd, buildx, compose plugin | Docker's apt repo | latest at build time |
 | GitHub CLI `gh` | cli.github.com apt repo | latest at build time |
-| git, git-lfs, curl, wget, jq, unzip, zip, xz-utils, rsync, gnupg, openssh-client, build-essential, python3 + pip + venv, sudo, tzdata, locales, iptables, fuse-overlayfs | Ubuntu archive | base image digest |
+| Node.js 22.23.3 LTS with npm, npx, corepack in `/usr/local/bin` | nodejs.org linux tarball, sha256-verified | `ARG NODE_VERSION`, `NODE_SHA256`, `NODE_SHA256_ARM64` |
+| git, git-lfs, curl, wget, jq, unzip, zip, xz-utils, rsync, gnupg, openssh-client, build-essential, python3 + pip + venv, sudo, tzdata, locales, iptables, fuse-overlayfs, file | Ubuntu archive | base image digest |
+| xvfb, xauth, zstd, pkg-config, netcat-openbsd, dnsutils | Ubuntu archive | base image digest |
+
+Beyond the runner's own needs, the image carries only tools that hosted
+`ubuntu-latest` (and the `catthehacker/ubuntu:act-24.04` image the old fleets
+used) provide and that CI of Node, Python and Docker projects commonly
+assumes without installing:
+
+- **Node.js** (`node`, `npm`, `npx`, `corepack`): test steps call `node`
+  directly (lighthouseOS runs `node --check`). `actions/setup-node` still
+  installs other versions into the tool cache.
+- **xvfb, xauth:** headless X for browser, Electron and GUI tests (`Xvfb`,
+  `xvfb-run -a`). Xvfb pulls in Mesa's software GL (about 180 MB), which
+  headless browsers use too.
+- **zstd:** `actions/cache` compresses with zstd when it is present and falls
+  back to gzip, which is slower and misses caches saved by hosted runners.
+- **pkg-config:** native npm and pip builds (node-gyp, `pip install` of C
+  extensions) look up libraries with it.
+- **netcat-openbsd** (`nc`), **dnsutils** (`dig`, `nslookup`): waiting for a
+  service port and debugging DNS in service-container jobs.
 
 - User `runner` (uid 1001) is in the `docker` and `sudo` groups and has
   passwordless sudo. Its uid is fixed so warm cache leases stay owned by the
@@ -118,6 +138,15 @@ after a new release (ADR-001).
   ```sh
   curl -s https://api.github.com/repos/actions/runner/releases/latest \
     | jq -r '.tag_name, (.body | capture("BEGIN SHA linux-x64 -->(?<x>[0-9a-f]+)").x)'
+  ```
+
+- **Node.js:** take the newest v22 from
+  <https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt> and update
+  `NODE_VERSION`, `NODE_SHA256` (`linux-x64.tar.xz`) and `NODE_SHA256_ARM64`
+  (`linux-arm64.tar.xz`):
+
+  ```sh
+  curl -s https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt | grep -E 'linux-(x64|arm64)\.tar\.xz'
   ```
 
 - **Base image:** run

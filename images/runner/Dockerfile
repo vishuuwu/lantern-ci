@@ -15,6 +15,10 @@ FROM ubuntu:24.04@${UBUNTU_DIGEST}
 ARG RUNNER_VERSION=2.337.0
 ARG RUNNER_SHA256=70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613
 ARG RUNNER_SHA256_ARM64=9b1dc70626422526e3c94767cf024896beb15da5342a3f4819bf2feac13e0393
+# Bump: https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt (the .tar.xz lines).
+ARG NODE_VERSION=22.23.3
+ARG NODE_SHA256=df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de
+ARG NODE_SHA256_ARM64=a44aeb94849a299b22df10b9e622ec2f605c2183501bc40590705131de7c740f
 ARG RUNNER_UID=1001
 ARG IMAGE_VERSION=dev
 ARG TARGETARCH
@@ -24,6 +28,7 @@ LABEL org.opencontainers.image.title="lantern-runner" \
       org.opencontainers.image.base.name="docker.io/library/ubuntu:24.04" \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
       dev.lantern.runner-version="${RUNNER_VERSION}" \
+      dev.lantern.node-version="${NODE_VERSION}" \
       dev.lantern.image-os="ubuntu24" \
       dev.lantern.image-version="${IMAGE_VERSION}"
 
@@ -44,6 +49,7 @@ RUN apt-get update \
       unzip zip xz-utils sudo python3 python3-pip python3-venv \
       openssh-client tzdata locales rsync iptables fuse-overlayfs \
       procps iproute2 lsb-release software-properties-common file \
+      zstd pkg-config netcat-openbsd dnsutils xvfb xauth \
  && locale-gen en_US.UTF-8 \
  && git lfs install --system \
  && rm -rf /var/lib/apt/lists/*
@@ -64,6 +70,19 @@ RUN install -m 0755 -d /etc/apt/keyrings \
  && apt-get install -y --no-install-recommends \
       docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin gh \
  && rm -rf /var/lib/apt/lists/*
+
+# Node.js LTS from nodejs.org, verified against its SHASUMS256.txt.
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) arch=x64;   sum="${NODE_SHA256}" ;; \
+      arm64) arch=arm64; sum="${NODE_SHA256_ARM64}" ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && tarball="node-v${NODE_VERSION}-linux-${arch}.tar.xz" \
+ && curl -fsSL -o "/tmp/${tarball}" "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}" \
+ && echo "${sum}  /tmp/${tarball}" | sha256sum -c - \
+ && tar -xJf "/tmp/${tarball}" -C /usr/local --strip-components=1 --no-same-owner \
+ && rm -f "/tmp/${tarball}" /usr/local/CHANGELOG.md /usr/local/LICENSE /usr/local/README.md \
+ && node --version && npm --version && npx --version && corepack --version
 
 # The job user. uid is fixed so cache leases written by one job are owned by
 # the same uid in the next.
