@@ -416,13 +416,14 @@ func (c *Controller) Events(ctx context.Context, repoName string, limit int) ([]
 
 func (c *Controller) Status(ctx context.Context) (core.SystemStatus, error) {
 	st := core.SystemStatus{
-		Version:   c.set.Version,
-		StartedAt: c.startedAt,
-		Host:      c.set.Host,
-		Budget:    c.deps.Admitter.Snapshot(),
-		Breakers:  map[string]core.BreakerState{},
-		Runtime:   c.set.Runtime,
-		Warnings:  slices.Clone(c.set.Warnings),
+		Version:    c.set.Version,
+		StartedAt:  c.startedAt,
+		Host:       c.set.Host,
+		Budget:     c.deps.Admitter.Snapshot(),
+		Breakers:   map[string]core.BreakerState{},
+		Runtime:    c.set.Runtime,
+		Warnings:   slices.Clone(c.set.Warnings),
+		ConsoleURL: c.set.ConsoleURL,
 	}
 	repos, err := c.deps.Store.ListRepositories(ctx)
 	if err != nil {

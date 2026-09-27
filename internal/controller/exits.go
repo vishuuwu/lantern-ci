@@ -199,6 +199,10 @@ func (c *Controller) adopt(ctx context.Context, repos []v1alpha1.Repository) err
 			if rec.State == stateBusy {
 				r.state = stateBusy
 			}
+			if rec.JobResult != "" {
+				// Keep the recorded result: a later persist must not drop it.
+				r.completed, r.result = true, rec.JobResult
+			}
 		}
 		if canReadopt {
 			r.ticket = readopter.Readopt(r.ticket)

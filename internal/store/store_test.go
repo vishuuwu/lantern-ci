@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -58,6 +59,46 @@ func TestMigrateFromEmptyAndReopen(t *testing.T) {
 	var fk int
 	require.NoError(t, s2.db.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fk))
 	require.Equal(t, 1, fk)
+}
+
+// TestUpgradeFromV1 opens a database written by a schema-v1 Lantern: the
+// job_result migration must apply and keep existing runner rows readable.
+func TestUpgradeFromV1(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	v1, err := migrationFS.ReadFile("migrations/0001_init.sql")
+	require.NoError(t, err)
+	for _, stmt := range []string{
+		`CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied INTEGER NOT NULL)`,
+		string(v1),
+		`INSERT INTO schema_version (version, applied) VALUES (1, 0)`,
+		`INSERT INTO repositories (name, spec, generation, created, updated) VALUES ('app', '{}', 1, 0, 0)`,
+		`INSERT INTO runners (id, repo, state, created) VALUES ('old', 'app', 'busy', 1)`,
+	} {
+		_, err := db.ExecContext(ctx, stmt)
+		require.NoError(t, err)
+	}
+	require.NoError(t, db.Close())
+
+	s, err := New(ctx, path, Options{}, nil)
+	require.NoError(t, err)
+	defer s.Close()
+	v, err := s.SchemaVersion(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, v)
+
+	runners, err := s.ListRunners(ctx, false)
+	require.NoError(t, err)
+	require.Len(t, runners, 1)
+	require.Equal(t, "old", runners[0].ID)
+	require.Empty(t, runners[0].JobResult)
+
+	require.NoError(t, s.SetRunnerJobResult(ctx, "old", "failed"))
+	runners, err = s.ListRunners(ctx, false)
+	require.NoError(t, err)
+	require.Equal(t, "failed", runners[0].JobResult)
 }
 
 func TestRefusesNewerSchema(t *testing.T) {
@@ -156,6 +197,22 @@ func TestRunnersLifecycle(t *testing.T) {
 	active, err = s.ListRunners(ctx, true)
 	require.NoError(t, err)
 	require.Len(t, active, 1)
+
+	// The job result survives FinishRunner and a later PutRunner without
+	// one; a late completion can still set it on a finished runner.
+	require.NoError(t, s.PutRunner(ctx, core.RunnerRecord{ID: "r3", RepoName: "app", State: "busy", JobResult: "succeeded"}))
+	require.NoError(t, s.FinishRunner(ctx, "r3", core.ExitInfo{ExitCode: 0, FinishedAt: t0.Add(4 * time.Hour)}))
+	require.NoError(t, s.PutRunner(ctx, core.RunnerRecord{ID: "r3", RepoName: "app", State: StateDone}))
+	require.NoError(t, s.SetRunnerJobResult(ctx, "r2", "canceled"))
+	require.ErrorIs(t, s.SetRunnerJobResult(ctx, "nope", "failed"), core.ErrNotFound)
+	all, err = s.ListRunners(ctx, false)
+	require.NoError(t, err)
+	byID = map[string]core.RunnerRecord{}
+	for _, r := range all {
+		byID[r.ID] = r
+	}
+	require.Equal(t, "succeeded", byID["r3"].JobResult)
+	require.Equal(t, "canceled", byID["r2"].JobResult)
 
 	// Deleting the repo removes runners but keeps events.
 	require.NoError(t, s.AppendEvent(ctx, core.Event{RepoName: "app", Reason: "Applied", Message: "created"}))

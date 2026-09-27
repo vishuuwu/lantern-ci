@@ -172,7 +172,22 @@ func (s *fakeStore) UpdateStatus(_ context.Context, name string, st v1alpha1.Rep
 func (s *fakeStore) PutRunner(_ context.Context, r core.RunnerRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r.JobResult == "" { // like internal/store: a known result is final
+		r.JobResult = s.runners[r.ID].JobResult
+	}
 	s.runners[r.ID] = r
+	return nil
+}
+
+func (s *fakeStore) SetRunnerJobResult(_ context.Context, id, result string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.runners[id]
+	if !ok {
+		return core.ErrNotFound
+	}
+	r.JobResult = result
+	s.runners[id] = r
 	return nil
 }
 
@@ -665,12 +680,17 @@ type fakePreflighter struct {
 	// unreachable reports CredentialValid Unknown with no token facts, as
 	// preflight does when GitHub cannot be reached.
 	unreachable bool
+	jobs        []core.JobInfo // reported as PreflightResult.Jobs
+	labels      []string       // reported as PreflightResult.Labels
+	lastRepo    v1alpha1.Repository
+	lastCred    core.Credential
 }
 
-func (p *fakePreflighter) Run(_ context.Context, _ v1alpha1.Repository, _ core.Credential) core.PreflightResult {
+func (p *fakePreflighter) Run(_ context.Context, repo v1alpha1.Repository, cred core.Credential) core.PreflightResult {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.runs++
+	p.lastRepo, p.lastCred = repo, cred
 	var res core.PreflightResult
 	for _, t := range []string{v1alpha1.CondCredentialValid, v1alpha1.CondRepoAccessible, v1alpha1.CondPermissionsSufficient, v1alpha1.CondActionsPolicyOK, v1alpha1.CondWorkflowsCompatible} {
 		c := cond(t, v1alpha1.ConditionTrue, "OK", "ok")
@@ -688,6 +708,8 @@ func (p *fakePreflighter) Run(_ context.Context, _ v1alpha1.Repository, _ core.C
 	res.Token.Kind = "fine-grained-pat"
 	res.Token.ExpiresAt = p.expires
 	res.Repo.DefaultBranch = "main"
+	res.Jobs = slices.Clone(p.jobs)
+	res.Labels = slices.Clone(p.labels)
 	return res
 }
 
@@ -889,11 +911,12 @@ func (f *fakeScaleSet) sessionCount() int {
 }
 
 type fakeSession struct {
-	mu     sync.Mutex
-	msgs   chan *scaleset.RunnerScaleSetMessage
-	stats  *scaleset.RunnerScaleSetStatistic
-	closed bool
-	nextID int
+	mu       sync.Mutex
+	msgs     chan *scaleset.RunnerScaleSetMessage
+	stats    *scaleset.RunnerScaleSetStatistic
+	closed   bool
+	nextID   int
+	acquired [][]int64 // every AcquireJobs call
 }
 
 func (s *fakeSession) GetMessage(ctx context.Context, _, _ int) (*scaleset.RunnerScaleSetMessage, error) {
@@ -907,7 +930,18 @@ func (s *fakeSession) GetMessage(ctx context.Context, _, _ int) (*scaleset.Runne
 
 func (s *fakeSession) DeleteMessage(context.Context, int) error { return nil }
 
-func (s *fakeSession) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) { return ids, nil }
+func (s *fakeSession) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.acquired = append(s.acquired, slices.Clone(ids))
+	return ids, nil
+}
+
+func (s *fakeSession) acquireCalls() [][]int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.acquired)
+}
 
 func (s *fakeSession) Session() scaleset.RunnerScaleSetSession {
 	var sess scaleset.RunnerScaleSetSession

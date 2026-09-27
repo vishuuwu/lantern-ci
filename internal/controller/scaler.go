@@ -104,6 +104,7 @@ func (s *scaler) HandleJobCompleted(_ context.Context, j *scaleset.JobCompleted)
 	c.refreshCountsLocked(rs)
 	c.markDirtyLocked(rs.name)
 	c.mu.Unlock()
+	c.recordJobResult(rs.name, j.RunnerName, result)
 	rs.kick()
 
 	c.m.JobsTotal.WithLabelValues(rs.name, result).Inc()
@@ -480,6 +481,48 @@ func (c *Controller) breakerOpened(name, reason string) {
 		Title: "Lantern: runners paused for " + name,
 		Text:  msg + ". Check `lanternctl describe repo " + name + "` and the runner events.",
 	})
+}
+
+// jobResultSetter is an optional Store capability: set the job result of a
+// runner record without touching anything else (internal/store implements it).
+type jobResultSetter interface {
+	SetRunnerJobResult(ctx context.Context, id, result string) error
+}
+
+// recordJobResult persists a JobCompleted result. A tracked runner is written
+// whole (its record carries the result); a runner that already exited, whose
+// completion arrived late, gets only its result set, so the finished record
+// is not resurrected. Under runnerMu this is ordered with FinishRunner, which
+// leaves the result alone.
+func (c *Controller) recordJobResult(repo, id, result string) {
+	c.runnerMu.Lock()
+	defer c.runnerMu.Unlock()
+	c.mu.Lock()
+	r := c.runners[id]
+	var rec core.RunnerRecord
+	if r != nil {
+		rec = r.record()
+	}
+	c.mu.Unlock()
+	ctx, cancel := c.storeCtx()
+	defer cancel()
+	if r != nil {
+		if err := c.deps.Store.PutRunner(ctx, rec); err != nil {
+			c.log.Warn("persisting runner", slog.String("runner", id), slog.Any("err", err))
+		}
+		return
+	}
+	setter, ok := c.deps.Store.(jobResultSetter)
+	if !ok {
+		return
+	}
+	if err := setter.SetRunnerJobResult(ctx, id, result); err != nil {
+		lvl := slog.LevelWarn
+		if errors.Is(err, core.ErrNotFound) {
+			lvl = slog.LevelDebug // not a runner of ours, or already pruned
+		}
+		c.log.Log(ctx, lvl, "recording job result", slog.String("repo", repo), slog.String("runner", id), slog.Any("err", err))
+	}
 }
 
 // persistRunner writes the runner's current record. runnerMu orders the

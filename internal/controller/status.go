@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/fastcode/lantern/api/v1alpha1"
@@ -97,6 +98,7 @@ func computePhase(spec v1alpha1.RepositorySpec, st v1alpha1.RepositoryStatus, de
 // the phase-transition event, if any.
 func finalizeStatus(name string, spec v1alpha1.RepositorySpec, st *v1alpha1.RepositoryStatus, deleting bool, now time.Time) *core.Event {
 	old := st.Phase
+	st.NewJobs = newJobKeys(spec.Jobs, st.Jobs)
 	st.Phase = computePhase(spec, *st, deleting)
 	ready := cond(v1alpha1.CondReady, v1alpha1.ConditionFalse, string(st.Phase), readyMessage(*st))
 	if st.Phase == v1alpha1.PhaseReady {
@@ -148,7 +150,27 @@ func readyMessage(st v1alpha1.RepositoryStatus) string {
 func copyStatus(st v1alpha1.RepositoryStatus) v1alpha1.RepositoryStatus {
 	st.Conditions = slices.Clone(st.Conditions)
 	st.Findings = slices.Clone(st.Findings)
+	st.Jobs = slices.Clone(st.Jobs)
+	st.NewJobs = slices.Clone(st.NewJobs)
 	return st
+}
+
+// newJobKeys lists Lantern-compatible job keys absent from spec.jobs.known.
+// Without a selection (known empty) nothing counts as new.
+func newJobKeys(spec v1alpha1.JobsSpec, jobs []v1alpha1.JobInfo) []string {
+	if len(spec.Known) == 0 {
+		return nil
+	}
+	var out []string
+	for _, j := range jobs {
+		if j.Class != v1alpha1.JobClassLantern {
+			continue
+		}
+		if !slices.ContainsFunc(spec.Known, func(k string) bool { return strings.EqualFold(k, j.Key) }) {
+			out = append(out, j.Key)
+		}
+	}
+	return out
 }
 
 // mutateStatus applies fn to the repository's status. When the controller

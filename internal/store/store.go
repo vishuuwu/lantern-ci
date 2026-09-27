@@ -272,6 +272,7 @@ func requireRow(res sql.Result, kind, name string) error {
 // ---------- Runners ----------
 
 // PutRunner inserts or replaces a runner record. The repository must exist.
+// An empty JobResult keeps the stored one: a result, once known, is final.
 func (s *Store) PutRunner(ctx context.Context, r core.RunnerRecord) error {
 	if r.ID == "" {
 		return errors.New("store: put runner: empty id")
@@ -290,16 +291,18 @@ func (s *Store) PutRunner(ctx context.Context, r core.RunnerRecord) error {
 		}
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO runners (id, repo, container_id, lease_id, ticket_mem, state, job_id, job_name,
-			                     workflow_ref, created, started, finished, exit_code, infra, reason)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			                     workflow_ref, created, started, finished, exit_code, infra, reason, job_result)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				repo = excluded.repo, container_id = excluded.container_id, lease_id = excluded.lease_id,
 				ticket_mem = excluded.ticket_mem, state = excluded.state, job_id = excluded.job_id,
 				job_name = excluded.job_name, workflow_ref = excluded.workflow_ref, created = excluded.created,
 				started = excluded.started, finished = excluded.finished, exit_code = excluded.exit_code,
-				infra = excluded.infra, reason = excluded.reason`,
+				infra = excluded.infra, reason = excluded.reason,
+				job_result = CASE WHEN excluded.job_result != '' THEN excluded.job_result ELSE runners.job_result END`,
 			r.ID, r.RepoName, r.ContainerID, r.LeaseID, r.TicketMem, r.State, r.JobID, r.JobName,
-			r.WorkflowRef, r.CreatedAt.UnixNano(), nanos(r.StartedAt), nanos(r.FinishedAt), r.ExitCode, r.Infra, r.Reason)
+			r.WorkflowRef, r.CreatedAt.UnixNano(), nanos(r.StartedAt), nanos(r.FinishedAt), r.ExitCode, r.Infra, r.Reason,
+			r.JobResult)
 		if err != nil {
 			return fmt.Errorf("store: put runner %s: %w", r.ID, err)
 		}
@@ -308,7 +311,7 @@ func (s *Store) PutRunner(ctx context.Context, r core.RunnerRecord) error {
 }
 
 const runnerColumns = `id, repo, container_id, lease_id, ticket_mem, state, job_id, job_name,
-	workflow_ref, created, started, finished, exit_code, infra, reason`
+	workflow_ref, created, started, finished, exit_code, infra, reason, job_result`
 
 // ListRunners returns runners ordered by creation time. With activeOnly,
 // finished (done/failed) runners are omitted.
@@ -330,7 +333,7 @@ func (s *Store) ListRunners(ctx context.Context, activeOnly bool) ([]core.Runner
 			started, finished, exitRaw sql.NullInt64
 		)
 		if err := rows.Scan(&r.ID, &r.RepoName, &r.ContainerID, &r.LeaseID, &r.TicketMem, &r.State, &r.JobID,
-			&r.JobName, &r.WorkflowRef, &created, &started, &finished, &exitRaw, &r.Infra, &r.Reason); err != nil {
+			&r.JobName, &r.WorkflowRef, &created, &started, &finished, &exitRaw, &r.Infra, &r.Reason, &r.JobResult); err != nil {
 			return nil, fmt.Errorf("store: list runners: %w", err)
 		}
 		r.CreatedAt = time.Unix(0, created).UTC()
@@ -342,6 +345,19 @@ func (s *Store) ListRunners(ctx context.Context, activeOnly bool) ([]core.Runner
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// SetRunnerJobResult records the GitHub result of the runner's job without
+// touching the rest of the record, so a completion that arrives after the
+// runner exited does not undo FinishRunner.
+func (s *Store) SetRunnerJobResult(ctx context.Context, id, result string) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE runners SET job_result = ? WHERE id = ?`, result, id)
+		if err != nil {
+			return fmt.Errorf("store: set job result of runner %s: %w", id, err)
+		}
+		return requireRow(res, "runner", id)
+	})
 }
 
 // FinishRunner records a runner's exit. The state becomes "failed" for

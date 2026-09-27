@@ -216,7 +216,7 @@ func (c *Controller) runListener(ctx context.Context, rs *repoRuntime, repo v1al
 }
 
 func (c *Controller) listen(ctx context.Context, rs *repoRuntime, sess SessionClient, ssID, maxRunners int, log *slog.Logger) error {
-	l, err := listener.New(sess, listener.Config{ScaleSetID: ssID, MaxRunners: maxRunners, Logger: log.WithGroup("listener")})
+	l, err := listener.New(c.filterJobs(rs, sess, log), listener.Config{ScaleSetID: ssID, MaxRunners: maxRunners, Logger: log.WithGroup("listener")})
 	if err != nil {
 		return fmt.Errorf("creating listener: %w", err)
 	}
@@ -367,6 +367,11 @@ func (c *Controller) runPreflight(ctx context.Context, repo v1alpha1.Repository,
 			setCondition(&st.Conditions, cd, now)
 		}
 		st.Findings = res.Findings
+		// nil means the workflows could not be read; the job filter keeps
+		// resolving jobs against the last known list.
+		if res.Jobs != nil {
+			st.Jobs = toStatusJobs(res.Jobs)
+		}
 		st.LastPreflight = &now
 		// Token facts come from a successful GitHub response; when preflight
 		// could not get one (outage, 401, 404) keep the last known expiry.

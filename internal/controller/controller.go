@@ -86,6 +86,8 @@ type Settings struct {
 	Host     core.HostFacts
 	Runtime  string
 	Warnings []string
+	// ConsoleURL is reported by Status ("" = console disabled).
+	ConsoleURL string
 }
 
 const (
@@ -98,6 +100,7 @@ const (
 	maxSessionFailures   = 5
 	sessionConflictWait  = 30 * time.Second
 	waitingEventInterval = 5 * time.Minute
+	skippedEventInterval = 10 * time.Minute
 	tokenExpiryWarning   = 7 * 24 * time.Hour
 )
 
@@ -175,6 +178,7 @@ type repoRuntime struct {
 	canaryGen     int64 // generation a dispatch canary was sent for
 	defaultBranch string
 	preflighting  bool
+	skipEventAt   map[string]time.Time // job -> last "Skipped job" event
 }
 
 type runner struct {
@@ -205,6 +209,9 @@ func (r *runner) record() core.RunnerRecord {
 	rec := core.RunnerRecord{
 		ID: r.id, RepoName: r.repo, ContainerID: r.containerID, State: r.state,
 		JobID: r.jobID, JobName: r.jobName, WorkflowRef: r.workflowRef, CreatedAt: r.createdAt,
+	}
+	if r.completed {
+		rec.JobResult = r.result
 	}
 	if r.hasTicket {
 		rec.TicketMem = r.ticket.Memory
