@@ -150,7 +150,7 @@ else
 	chmod 0644 "$tmp/$deb"
 	chmod 0755 "$tmp"
 fi
-as_root apt-get update -qq
+pkg_refresh
 pkg_install jq
 as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$tmp/$deb"
 

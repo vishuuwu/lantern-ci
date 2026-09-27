@@ -274,12 +274,28 @@ go_arch() {
 	esac
 }
 
+# pkg_refresh: refresh apt package lists once per run. A broken third-party
+# repository (for example a PPA with no release for this Ubuntu version) makes
+# `apt-get update` exit non-zero even though the distro lists refreshed fine,
+# so that is a warning, not a failure; a missing package still fails later.
+LANTERN_PKG_REFRESHED=0
+pkg_refresh() {
+	have apt-get || return 0
+	[[ "$LANTERN_PKG_REFRESHED" == 1 ]] && return 0
+	LANTERN_PKG_REFRESHED=1
+	if ! as_root apt-get update -qq; then
+		log_warn "apt-get update reported errors (see the E: lines above); continuing with the package lists that did refresh"
+		log_info "a repository listed in /etc/apt/sources.list.d is broken for this release; fix or disable it when convenient"
+	fi
+}
+
 # pkg_install PKG...: install distro packages (Debian/Ubuntu, Fedora/RHEL,
 # SUSE, Arch). Package names are passed through unchanged.
 pkg_install() {
 	local like
 	like="$(os_like)"
 	if have apt-get; then
+		pkg_refresh
 		as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
 	elif have dnf; then
 		as_root dnf install -y "$@"

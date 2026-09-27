@@ -116,3 +116,7 @@ Then `systemctl reload lantern-egress`. `egress-firewall.sh render` shows the ru
 - `lantern --dry-run <command>`: shows exactly what would be changed.
 - `logLevel: debug` in `lantern.yaml`, then `lantern restart`: verbose daemon logs, which never include tokens.
 - `lanternctl get repo NAME -o yaml`: the full stored resource, including status.
+
+## `apt-get update` errors during install
+
+A broken third-party apt repository, such as a PPA with no release for your Ubuntu version (`does not have a Release file`), makes `apt-get update` fail even when the distro lists refreshed. The installer warns and continues. It only stops if a package it needs can't be installed. To make the error go away, fix or remove the file under `/etc/apt/sources.list.d/` that it names.
