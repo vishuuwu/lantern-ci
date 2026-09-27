@@ -81,7 +81,7 @@ type ExitInfo struct {
 type Lease struct {
 	ID       string
 	RepoName string
-	Path     string // host path; executor mounts subdirs (docker/, tool-cache/, home-cache/)
+	Path     string // host path; executor mounts subdirs (docker/, toolcache/, home/)
 	Fresh    bool   // newly created, empty
 	Bytes    int64  // size at acquire time (approx)
 }
@@ -131,6 +131,7 @@ type HostFacts struct {
 	DataDirFS       string // filesystem type
 	XFSProjectQuota bool
 	KernelVersion   string
+	DataDirBytes    int64 // total size of the filesystem holding DataDir (0 = unknown)
 }
 
 // ---------- Interfaces ----------
@@ -306,6 +307,14 @@ type Store interface {
 }
 
 var ErrNotFound = errors.New("not found")
+
+// ErrConflict marks a request that clashes with current state (e.g. deleting
+// a credential still referenced, cutover while blocked). The API maps it to 409.
+var ErrConflict = errors.New("conflict")
+
+// ErrInvalid marks a request that is malformed or fails validation. The API
+// maps it (and *v1alpha1.ValidationError) to 400.
+var ErrInvalid = errors.New("invalid")
 
 type RunnerRecord struct {
 	ID          string
