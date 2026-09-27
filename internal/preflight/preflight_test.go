@@ -376,13 +376,16 @@ func TestBillyWorkflows(t *testing.T) {
 	repo := testRepo("self-hosted", "lighthouse-ci")
 	res := runPreflight(t, gh, repo)
 
+	// A deploy job with no runner is a warning about the repo's deploy
+	// setup (Lantern never runs deploys), so it doesn't fail the check.
 	w := cond(res, v1alpha1.CondWorkflowsCompatible)
-	require.Equal(t, F, w.Status)
-	require.Equal(t, "Incompatible", w.Reason)
+	require.Equal(t, T, w.Status)
 
-	staging := findingsWith(res, "NoRunnerForLabels")
+	require.Empty(t, findingsWith(res, "NoRunnerForLabels"))
+	staging := findingsWith(res, "DeployRunnerMissing")
 	require.Len(t, staging, 1)
-	require.Equal(t, v1alpha1.SeverityError, staging[0].Severity)
+	require.Equal(t, v1alpha1.SeverityWarning, staging[0].Severity)
+	require.Contains(t, staging[0].Fix, "Runners registered to another repository can't serve it")
 	require.Equal(t, "deploy-staging.yml:20 job deploy", staging[0].Location)
 	require.Contains(t, staging[0].Message, "[self-hosted, billy-staging]")
 	require.Contains(t, staging[0].Message, "24h")

@@ -534,7 +534,7 @@ func (a *analyzer) classify(r *jobRecord) {
 		// Matrix legs and taken branches that need other runners still
 		// queue if nobody serves them.
 		for _, t := range byClass[tOther] {
-			a.checkServed(loc, ignoreHint, t)
+			a.checkServed(loc, ignoreHint, t, r.looksLikeDeploy())
 		}
 
 	case len(byClass[tUnresolved]) > 0:
@@ -559,7 +559,7 @@ func (a *analyzer) classify(r *jobRecord) {
 	default:
 		r.Class = JobOtherSelfHosted
 		for _, t := range byClass[tOther] {
-			a.checkServed(loc, ignoreHint, t)
+			a.checkServed(loc, ignoreHint, t, r.looksLikeDeploy())
 		}
 	}
 }
@@ -595,7 +595,10 @@ func (a *analyzer) unknownHint(why string) string {
 }
 
 // checkServed reports whether some runner other than Lantern serves t.
-func (a *analyzer) checkServed(loc, ignoreHint string, t target) {
+// deploy marks deploy jobs, which Lantern never runs: a missing runner for
+// one is a warning about the repository's deploy setup, not a problem that
+// blocks onboarding.
+func (a *analyzer) checkServed(loc, ignoreHint string, t target, deploy bool) {
 	desc := formatTarget(t)
 	missing := a.missingLabels(t)
 	addLabels := ""
@@ -634,6 +637,10 @@ func (a *analyzer) checkServed(loc, ignoreHint string, t target) {
 		a.add(v1alpha1.SeverityWarning, "RunnerOffline", loc,
 			fmt.Sprintf("needs %s; only offline runners (%s) have these labels, so it will queue until one comes back", desc, strings.Join(offline, ", ")),
 			"Bring the runner back online, "+addLabels+"or "+ignoreHint+".")
+	case deploy:
+		a.add(v1alpha1.SeverityWarning, "DeployRunnerMissing", loc,
+			fmt.Sprintf("needs %s, and no runner registered to this repository has these labels, so this deploy job waits up to 24h and then fails. That is already the case today; Lantern doesn't run deploy jobs", desc),
+			fmt.Sprintf("Register a runner with these labels for this repository on the host it deploys to (repository Settings → Actions → Runners → New self-hosted runner). Runners registered to another repository can't serve it. Or %s to silence this.", ignoreHint))
 	default:
 		a.add(v1alpha1.SeverityError, "NoRunnerForLabels", loc,
 			fmt.Sprintf("needs %s, which no registered runner provides, so it will queue for up to 24h and then fail", desc),
