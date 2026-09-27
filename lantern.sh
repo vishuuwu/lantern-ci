@@ -901,8 +901,12 @@ install_network() {
 	fi
 	# A fixed bridge name lets the egress firewall match the interface
 	# without depending on docker's generated br-<id> name.
+	# Matches what lanternd's executor creates: managed label, and no
+	# inter-container traffic so one job cannot reach another.
 	args=(network create --driver bridge --label dev.lantern.component=network
-		-o "com.docker.network.bridge.name=$LANTERN_NETWORK_BRIDGE")
+		--label dev.lantern.managed=true
+		-o "com.docker.network.bridge.name=$LANTERN_NETWORK_BRIDGE"
+		-o com.docker.network.bridge.enable_icc=false)
 	[[ -n "$LANTERN_NETWORK_SUBNET" ]] && args+=(--subnet "$LANTERN_NETWORK_SUBNET")
 	docker_cmd "${args[@]}" "$net"
 }
