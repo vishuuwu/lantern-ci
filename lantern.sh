@@ -208,9 +208,12 @@ journal() {
 }
 
 # managed_containers: IDs of running Lantern job containers (never the
-# mirror or anything else; job containers alone carry this label).
+# mirror or anything else; job containers alone carry this label) of this
+# daemon's instance; unlabelled ones belong to "default".
 managed_containers() {
-	docker_read ps -q --filter "label=$MANAGED_LABEL" 2>/dev/null || true
+	local inst="${RV[INSTANCE]:-default}"
+	docker_read ps --filter "label=$MANAGED_LABEL" --format '{{.ID}} {{.Label "dev.lantern.instance"}}' 2>/dev/null |
+		awk -v inst="$inst" '$2 == inst || ($2 == "" && inst == "default") { print $1 }' || true
 }
 count_managed() {
 	local ids
@@ -803,11 +806,37 @@ install_files() {
 	log_ok "binaries in $LANTERN_BINDIR, tooling in $LANTERN_LIBDIR ($LANTERN_SBIN_LINK)"
 }
 
+# Exact memoryLimit lines of the example config shipped before job memory
+# became burstable. An install copied them verbatim, which pins jobs to small
+# hard limits; when all three are still unedited they are removed.
+LEGACY_LIMIT_LINES=(
+	'    memoryLimit: 2Gi     # hard container limit (swap disabled)'
+	'    memoryLimit: 4Gi'
+	'    memoryLimit: 8Gi'
+)
+
+migrate_config() {
+	local cur l n=0 tmp
+	cur="$(as_root --read cat "$LANTERN_CONFIG")"
+	for l in "${LEGACY_LIMIT_LINES[@]}"; do
+		grep -qxF -- "$l" <<<"$cur" && n=$((n + 1))
+	done
+	((n == ${#LEGACY_LIMIT_LINES[@]})) || return 0
+	log_info "removing the old example's fixed job memory limits (2Gi/4Gi/8Gi) so jobs can use free CI memory"
+	tmp="$(mktemp)"
+	printf '%s\n' "$cur" | grep -vxF -f <(printf '%s\n' "${LEGACY_LIMIT_LINES[@]}") >"$tmp" || true
+	as_root cp -a "$LANTERN_CONFIG" "$LANTERN_CONFIG.bak.$(date +%Y%m%d%H%M%S)"
+	write_root_file "$LANTERN_CONFIG" 0640 "root:$LANTERN_GROUP" <"$tmp"
+	rm -f "$tmp"
+	log_ok "migrated $LANTERN_CONFIG (backup kept next to it)"
+}
+
 install_config() {
 	local mirror="$1" example="$LANTERN_ROOT/examples/lantern.yaml" tmp
 	log_step "Configuration"
 	if as_root --read test -e "$LANTERN_CONFIG"; then
-		log_ok "$LANTERN_CONFIG exists; left untouched"
+		log_ok "$LANTERN_CONFIG exists; keeping your settings"
+		migrate_config
 		if ((mirror)) && ! as_root --read grep -qE '^\s*registryMirror:\s*"?http' "$LANTERN_CONFIG"; then
 			log_warn "set runner.registryMirror: http://$LANTERN_MIRROR_NAME:5000 in $LANTERN_CONFIG to use the mirror"
 		fi
