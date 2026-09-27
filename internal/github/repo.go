@@ -276,3 +276,29 @@ func (c *Client) Identity(ctx context.Context, owner string) (tokenLogin, ownerT
 	}
 	return tokenLogin, ownerType
 }
+
+// AccessibleRepos lists the repositories this token can see ("owner/name"),
+// at most limit of them. For a fine-grained token that is exactly its
+// repository selection (plus public repos when it has public access), which
+// turns a bare 404 into "the token can see X and Y, not Z".
+func (c *Client) AccessibleRepos(ctx context.Context, limit int) ([]string, error) {
+	var out []string
+	next := "/user/repos?per_page=100&sort=full_name"
+	for next != "" && len(out) < limit {
+		var page []struct {
+			FullName string `json:"full_name"`
+		}
+		resp, err := c.getJSON(ctx, next, &page)
+		if err != nil {
+			return out, fmt.Errorf("list accessible repositories: %w", err)
+		}
+		for _, r := range page {
+			if len(out) == limit {
+				break
+			}
+			out = append(out, r.FullName)
+		}
+		next = nextLink(resp.header)
+	}
+	return out, nil
+}

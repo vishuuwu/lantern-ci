@@ -229,8 +229,8 @@ func (r *run) checkCredentialAndRepo(ctx context.Context) bool {
 		r.set(cc, v1alpha1.ConditionTrue, "Valid", "GitHub accepted the credential")
 		msg := fmt.Sprintf("404 for %s: the repository does not exist, is not granted to this token, or the organization has not approved the token", r.repo.Spec.GitHub)
 		fix, code := r.notFoundFix(), "RepoNotFound"
-		if m, f, ok := r.personalRepoCollaborator(ctx, gh); ok {
-			msg, fix, code = m, f, "PersonalRepoNotOwner"
+		if m, f, c, ok := r.diagnoseNotFound(ctx, gh); ok {
+			msg, fix, code = m, f, c
 		}
 		r.set(rc, v1alpha1.ConditionFalse, "NotFound", msg)
 		r.finding(v1alpha1.SeverityError, rc, code, r.repo.Spec.GitHub, msg, fix)
@@ -283,31 +283,86 @@ func (r *run) checkCredentialAndRepo(ctx context.Context) bool {
 	return true
 }
 
-// identityProber is implemented by the GitHub client; fakes may omit it.
+// Optional GitHub client capabilities used to explain a 404; fakes may omit them.
 type identityProber interface {
 	Identity(ctx context.Context, owner string) (tokenLogin, ownerType string)
 }
+type repoLister interface {
+	AccessibleRepos(ctx context.Context, limit int) ([]string, error)
+}
 
-// personalRepoCollaborator recognises the most common 404: a fine-grained
-// token made by someone other than the owner of a personal-account repo.
-// GitHub only lets such a token reach repos owned by its resource owner, so
-// collaborators' tokens can't, and only the owner can register runners.
-func (r *run) personalRepoCollaborator(ctx context.Context, gh core.GitHub) (msg, fix string, ok bool) {
-	if r.cred.Type == "app" || !strings.HasPrefix(r.cred.Token, "github_pat_") {
-		return "", "", false
+// diagnoseNotFound turns a 404 into a specific cause by asking GitHub what
+// the token can see, instead of listing every possible reason.
+func (r *run) diagnoseNotFound(ctx context.Context, gh core.GitHub) (msg, fix, code string, ok bool) {
+	if r.cred.Type == "app" {
+		return "", "", "", false
 	}
-	ip, isProber := gh.(identityProber)
-	if !isProber {
-		return "", "", false
+	target := r.repo.Spec.GitHub
+	owner, _, _ := strings.Cut(target, "/")
+	fineGrained := strings.HasPrefix(r.cred.Token, "github_pat_")
+	editToken := fmt.Sprintf("On GitHub (signed in as the token's owner): Settings → Developer settings → Personal access tokens → Fine-grained tokens → open the token → Edit → Repository access → Only select repositories → add %s → Update. The change applies immediately; then run the checks again.", target)
+
+	var login, ownerType string
+	if ip, ok := gh.(identityProber); ok {
+		login, ownerType = ip.Identity(ctx, owner)
 	}
-	owner, _, _ := strings.Cut(r.repo.Spec.GitHub, "/")
-	login, ownerType := ip.Identity(ctx, owner)
-	if ownerType != "User" || login == "" || strings.EqualFold(login, owner) {
-		return "", "", false
+	if fineGrained && ownerType == "User" && login != "" && !strings.EqualFold(login, owner) {
+		return fmt.Sprintf("This token belongs to %s, but %s is %s's personal account. Fine-grained tokens can only reach a personal account's private repositories when that account creates them.", login, target, owner),
+			fmt.Sprintf("Sign in as %s and create the token there (resource owner %s, repository %s), or move the repository to an organization.", owner, owner, target),
+			"PersonalRepoNotOwner", true
 	}
-	msg = fmt.Sprintf("%s is a personal account, and this token belongs to %s. A fine-grained token only reaches a personal account's private repositories when that account created it, so a collaborator's token gets a 404. Only the owner can register self-hosted runners there.", owner, login)
-	fix = fmt.Sprintf("Ask %s to create the token (resource owner: %s; repository access: only %s; permissions: Administration read and write, Actions read, Contents read, Variables read and write). Or transfer the repository to an organization and create the token or a GitHub App there.", owner, owner, r.repo.Spec.GitHub)
-	return msg, fix, true
+
+	rl, ok := gh.(repoLister)
+	if !ok {
+		return "", "", "", false
+	}
+	repos, err := rl.AccessibleRepos(ctx, 200)
+	if err != nil {
+		return "", "", "", false
+	}
+	who := "This token"
+	if login != "" {
+		who = fmt.Sprintf("This token (owned by %s)", login)
+	}
+	var sameOwner, owners []string
+	seen := map[string]bool{}
+	for _, full := range repos {
+		if strings.EqualFold(full, target) {
+			return fmt.Sprintf("%s lists %s among its repositories, but GitHub returned 404 when opening it directly.", who, full),
+				fmt.Sprintf("Check the spelling in spec.github (GitHub has it as %s) and run the checks again.", full), "RepoNotFound", true
+		}
+		o, _, _ := strings.Cut(full, "/")
+		if strings.EqualFold(o, owner) {
+			sameOwner = append(sameOwner, full)
+		}
+		if !seen[strings.ToLower(o)] {
+			seen[strings.ToLower(o)] = true
+			owners = append(owners, o)
+		}
+	}
+	switch {
+	case len(repos) == 0:
+		return fmt.Sprintf("%s can't see any repositories, so its repository access doesn't include %s.", who, target),
+			editToken, "RepoNotSelected", true
+	case len(sameOwner) > 0:
+		return fmt.Sprintf("%s can see %s, but not %s. %s isn't in the token's selected repositories.", who, listSome(sameOwner, 5), target, target),
+			editToken, "RepoNotSelected", true
+	case fineGrained:
+		return fmt.Sprintf("%s only covers repositories owned by %s, not %s. A fine-grained token is tied to one resource owner, so it can't reach %s.", who, strings.Join(owners, ", "), owner, target),
+			fmt.Sprintf("Create a separate token with Resource owner set to %s and %s selected, and use it for this repository.", owner, target),
+			"WrongResourceOwner", true
+	default:
+		return fmt.Sprintf("%s can see %d repositories, none of them owned by %s, and not %s.", who, len(repos), owner, target),
+			fmt.Sprintf("Use a token from an account with access to %s (a classic token needs the repo scope).", target), "RepoNotFound", true
+	}
+}
+
+// listSome joins up to n names and says how many more there are.
+func listSome(names []string, n int) string {
+	if len(names) <= n {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:n], ", "), len(names)-n)
 }
 
 func (r *run) notFoundFix() string {

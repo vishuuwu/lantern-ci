@@ -469,39 +469,57 @@ func TestWorkflowConditionEdgeCases(t *testing.T) {
 	})
 }
 
-// identityGitHub adds the optional Identity probe to the fake.
-type identityGitHub struct {
+// diagGitHub adds the optional 404-diagnosis probes to the fake.
+type diagGitHub struct {
 	*fakeGitHub
 	login, ownerType string
+	repos            []string
 }
 
-func (g identityGitHub) Identity(context.Context, string) (string, string) {
-	return g.login, g.ownerType
+func (g diagGitHub) Identity(context.Context, string) (string, string) { return g.login, g.ownerType }
+func (g diagGitHub) AccessibleRepos(context.Context, int) ([]string, error) {
+	return g.repos, nil
 }
 
-func TestNotFoundExplainsPersonalRepoCollaborator(t *testing.T) {
-	run := func(login, ownerType string) core.PreflightResult {
+func TestNotFoundIsDiagnosedFromWhatTheTokenSees(t *testing.T) {
+	run := func(g diagGitHub) v1alpha1.Finding {
+		t.Helper()
 		gh := healthyGitHub(nil)
 		gh.probeErr = github.ErrNotFound
+		g.fakeGitHub = gh
 		p, err := New(Options{
-			GitHubFactory: func(v1alpha1.Repository, core.Credential) (core.GitHub, error) {
-				return identityGitHub{gh, login, ownerType}, nil
-			},
-			Now: func() time.Time { return testNow },
+			GitHubFactory: func(v1alpha1.Repository, core.Credential) (core.GitHub, error) { return g, nil },
+			Now:           func() time.Time { return testNow },
 		}, nil)
 		require.NoError(t, err)
 		res := p.Run(context.Background(), testRepo(), core.Credential{Ref: "app-pat", Type: "pat", Token: "github_pat_x"})
 		checkInvariants(t, res)
-		return res
+		fs := findingsWith(res, res.Findings[0].Code)
+		require.Len(t, fs, 1)
+		return fs[0]
 	}
-
-	res := run("bishal", "User")
-	fs := findingsWith(res, "PersonalRepoNotOwner")
-	require.Len(t, fs, 1)
-	require.Contains(t, fs[0].Message, "acme is a personal account, and this token belongs to bishal")
-	require.Contains(t, fs[0].Fix, "Ask acme to create the token")
-
-	// The owner's own token, or an organization repo, keeps the generic advice.
-	require.Len(t, findingsWith(run("acme", "User"), "RepoNotFound"), 1)
-	require.Len(t, findingsWith(run("bishal", "Organization"), "RepoNotFound"), 1)
+	tests := []struct {
+		name          string
+		g             diagGitHub
+		code, msg, fx string
+	}{
+		{"collaborator on personal repo", diagGitHub{login: "bishal", ownerType: "User"},
+			"PersonalRepoNotOwner", "belongs to bishal, but acme/app is acme's personal account", "Sign in as acme"},
+		{"repo not selected", diagGitHub{login: "acme", ownerType: "User", repos: []string{"acme/other", "acme/web"}},
+			"RepoNotSelected", "can see acme/other, acme/web, but not acme/app", "add acme/app"},
+		{"no repos at all", diagGitHub{login: "acme", ownerType: "User"},
+			"RepoNotSelected", "can't see any repositories", "Only select repositories"},
+		{"wrong resource owner", diagGitHub{login: "acme", ownerType: "Organization", repos: []string{"FastCodeAI/Billy"}},
+			"WrongResourceOwner", "only covers repositories owned by FastCodeAI, not acme", "Resource owner set to acme"},
+		{"listed but 404", diagGitHub{login: "acme", ownerType: "User", repos: []string{"acme/App"}},
+			"RepoNotFound", "lists acme/App among its repositories", "spelling"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := run(tt.g)
+			require.Equal(t, tt.code, f.Code)
+			require.Contains(t, f.Message, tt.msg)
+			require.Contains(t, f.Fix, tt.fx)
+		})
+	}
 }

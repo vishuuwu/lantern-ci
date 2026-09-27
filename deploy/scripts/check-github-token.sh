@@ -51,7 +51,14 @@ echo "  type:        $kind"
 exp="$(hdr github-authentication-token-expiration)"
 echo "  expires:     ${exp:-never or not reported}"
 scopes="$(hdr x-oauth-scopes)"
-[[ "$kind" == classic* ]] && echo "  scopes:      ${scopes:-none}"
+if [[ "$kind" == classic* ]]; then echo "  scopes:      ${scopes:-none}"; fi
+# For a fine-grained token this is exactly its repository selection.
+out="$(gh GET "/user/repos?per_page=100&sort=full_name")"; code="${out##*$'\n'}"; body="${out%$'\n'*}"
+if [[ "$code" == 200 ]]; then
+	n="$(jq length <<<"$body")"
+	echo "  can see:     $n repositories$( ((n == 100)) && echo ' (first 100)')"
+	jq -r '.[].full_name' <<<"$body" | sed 's/^/                 /'
+fi
 
 for repo in "$@"; do
 	echo
