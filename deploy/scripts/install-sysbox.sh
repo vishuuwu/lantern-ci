@@ -61,12 +61,43 @@ done
 
 log_step "sysbox $SYSBOX_VERSION"
 
+# allow_sysboxfs_fuse: Ubuntu's fusermount3 AppArmor profile (24.10 and
+# later) only allows FUSE mounts under home dirs, /mnt, /media, /tmp and
+# /run/user. sysbox-fs mounts /var/lib/sysboxfs/<container>, so without this
+# every sysbox container fails with "fusermount3: mount failed: Permission
+# denied". Extend the profile through its local include (idempotent) and
+# reload it.
+allow_sysboxfs_fuse() {
+	local profile=/etc/apparmor.d/fusermount3 local_file=/etc/apparmor.d/local/fusermount3 cur
+	[[ -r "$profile" ]] || return 0
+	if ! grep -q 'include if exists <local/fusermount3>' "$profile"; then
+		log_warn "$profile has no local include; if sysbox containers fail with 'fusermount3: Permission denied', allow mounts under /var/lib/sysboxfs in it"
+		return 0
+	fi
+	cur="$(as_root --read cat "$local_file" 2>/dev/null || true)"
+	if grep -q 'BEGIN lantern-sysbox' <<<"$cur"; then
+		log_ok "AppArmor lets sysbox-fs mount under /var/lib/sysboxfs"
+		return 0
+	fi
+	log_info "allowing sysbox-fs FUSE mounts under /var/lib/sysboxfs in the fusermount3 AppArmor profile"
+	printf '%s\n%s\n' "$cur" '# BEGIN lantern-sysbox (managed by Lantern install-sysbox.sh)
+# sysbox-fs mounts one FUSE filesystem per system container here.
+mount fstype=fuse options=(nosuid,nodev) options in (ro,rw,noatime,dirsync,nodiratime,noexec,sync) -> /var/lib/sysboxfs/**/,
+umount /var/lib/sysboxfs/**/,
+# END lantern-sysbox' | sed '/./,$!d' | write_root_file "$local_file" 0644 root:root
+	if [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" == Y ]]; then
+		as_root apparmor_parser -r "$profile"
+	fi
+	log_ok "AppArmor profile fusermount3 updated"
+}
+
 have docker || die "docker is not installed"
 runtimes="$(docker_read info --format "$DOCKER_RUNTIMES_FMT" 2>/dev/null || true)"
 if [[ " $runtimes " == *" sysbox-runc "* ]] && have sysbox-runc; then
 	installed="$(sysbox-runc --version 2>/dev/null | awk '/version:/ { print $2; exit }')"
 	log_ok "sysbox-runc ${installed:-?} is installed and registered with docker"
 	[[ "$installed" == "$SYSBOX_VERSION" ]] || log_info "pinned version is $SYSBOX_VERSION; upgrading sysbox is a manual step (it restarts running sysbox containers)"
+	allow_sysboxfs_fuse
 	exit 0
 fi
 
@@ -170,6 +201,7 @@ else
 	as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$tmp/$deb"
 fi
 
+allow_sysboxfs_fuse
 if is_dry_run; then
 	exit 0
 fi
