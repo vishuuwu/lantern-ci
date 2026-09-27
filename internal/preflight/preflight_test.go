@@ -523,3 +523,20 @@ func TestNotFoundIsDiagnosedFromWhatTheTokenSees(t *testing.T) {
 		})
 	}
 }
+
+func TestGroupJobFindings(t *testing.T) {
+	msg := "needs [self-hosted, billy-ci], which no registered runner provides, so it will queue for up to 24h and then fail"
+	var in []v1alpha1.Finding
+	for _, j := range []string{"ci.yml:34 job changes", "ci.yml:63 job lint", "ci.yml:95 job typecheck", "ci.yml:118 job secret-scan", "ci.yml:134 job tests", "ci.yml:202 job symlinks"} {
+		in = append(in, v1alpha1.Finding{Severity: v1alpha1.SeverityError, Check: v1alpha1.CondWorkflowsCompatible, Code: "NoRunnerForLabels", Location: j,
+			Message: msg, Fix: `Register a runner with these labels, add billy-ci to spec.labels if Lantern should run it, or add "ci.yml:lint" to spec.ignoreJobs if it is served elsewhere.`})
+	}
+	other := v1alpha1.Finding{Severity: v1alpha1.SeverityWarning, Code: "HostedLabel", Location: "merge-gate.yml:3 job up-to-date", Message: "stays on GitHub-hosted"}
+	out := groupJobFindings(append(in, other))
+
+	require.Len(t, out, 2)
+	require.Equal(t, "6 jobs need [self-hosted, billy-ci], which no registered runner provides, so they will queue for up to 24h and then fail", out[0].Message)
+	require.Equal(t, "ci.yml:34 job changes, ci.yml:63 job lint, ci.yml:95 job typecheck, ci.yml:118 job secret-scan and 2 more", out[0].Location)
+	require.Contains(t, out[0].Fix, "add these jobs to spec.ignoreJobs")
+	require.Equal(t, other, out[1])
+}

@@ -22,7 +22,10 @@ function fresh() {
   return {
     url: '', parsed: null, name: '', nameEdited: false,
     auth: 'token', token: '', credentialRef: '',
-    preview: null, labels: [],
+    // labelsEdited: the user typed the labels. Otherwise they are only a
+    // suggestion and every check lets Lantern infer them from the workflows
+    // again (a first check that couldn't read them suggests defaults).
+    preview: null, labels: [], labelsEdited: false,
     jobs: null, // saved selection: {spec, ignore, hostedTicked}
   };
 }
@@ -214,7 +217,7 @@ async function stepLink(page, ctx) {
       try {
         // A new link or token invalidates any earlier job choice.
         state.jobs = null;
-        await runPreview(state.labels.length && state.preview && state.preview.github === state.parsed.full ? state.labels : []);
+        await runPreview(state.labelsEdited && state.preview && state.preview.github === state.parsed.full ? state.labels : []);
         tokIn.value = '';
         go(ctx, 'verify');
       } catch (ex) {
@@ -294,7 +297,7 @@ function stepVerify(page, ctx) {
   again.addEventListener('click', () => busy(again, async () => {
     replace(err);
     try {
-      await runPreview(state.labels);
+      await runPreview(state.labelsEdited ? state.labels : []);
       state.jobs = null;
       const c = renderChecks(state.preview.conditions, state.preview.findings, { preview: true, token: state.preview.token, repo: state.preview.repo });
       replace(cardSlot, c.el);
@@ -363,6 +366,7 @@ function stepJobs(page, ctx) {
         replace(err);
         try {
           await runPreview(next);
+          state.labelsEdited = next.length > 0;
           if (next.length) state.labels = next;
           state.jobs = null;
           ctx.rerender();

@@ -663,3 +663,22 @@ func TestIdentity(t *testing.T) {
 	require.Equal(t, "bishal", login)
 	require.Empty(t, typ)
 }
+
+// A private repository has no fork PR approval setting; GitHub answers 422.
+func TestActionsPermissionsPrivateRepoForkSettingNotApplicable(t *testing.T) {
+	f := newFakeAPI(t)
+	f.handle("GET "+rp("/actions/permissions"), func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"enabled": true, "allowed_actions": "all"})
+	})
+	f.handle("GET "+rp("/actions/permissions/fork-pr-contributor-approval"), func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 422, map[string]string{"message": "Validation Failed"})
+	})
+	f.handle("GET "+rp("/actions/permissions/workflow"), func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"default_workflow_permissions": "read"})
+	})
+	c := newTestClient(t, f, patCred("github_pat_x"))
+	pol, err := c.ActionsPermissions(context.Background())
+	require.NoError(t, err)
+	require.True(t, pol.Enabled)
+	require.Equal(t, []string{PolicyFieldForkApproval}, pol.Unknown)
+}

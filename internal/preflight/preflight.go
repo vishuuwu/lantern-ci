@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -653,7 +654,7 @@ func (r *run) checkWorkflows(ctx context.Context) {
 
 	rep := AnalyzeWorkflows(files, in)
 	r.res.Jobs = rep.Infos
-	r.res.Findings = append(r.res.Findings, rep.Findings...)
+	r.res.Findings = append(r.res.Findings, groupJobFindings(rep.Findings)...)
 	total := 0
 	for _, j := range rep.Jobs {
 		if j.Class != JobIgnored {
@@ -672,4 +673,48 @@ func (r *run) checkWorkflows(ctx context.Context) {
 	default:
 		r.set(wc, v1alpha1.ConditionTrue, "Compatible", fmt.Sprintf("%d of %d jobs run on Lantern", rep.LanternJobs(), total))
 	}
+}
+
+// ignoreKeyRE matches the per-job part of a fix, e.g. `add "ci.yml:lint" to`.
+var ignoreKeyRE = regexp.MustCompile(`add "[^"]+" to spec\.ignoreJobs`)
+
+// groupJobFindings folds identical per-job findings (same severity, code and
+// message) into one that names the jobs, so 26 jobs sharing one problem read
+// as one problem, not 26. Per-job detail stays available in Jobs.
+func groupJobFindings(in []v1alpha1.Finding) []v1alpha1.Finding {
+	type key struct {
+		sev           v1alpha1.Severity
+		code, message string
+	}
+	groups := map[key][]v1alpha1.Finding{}
+	var order []key
+	for _, f := range in {
+		k := key{f.Severity, f.Code, f.Message}
+		if _, ok := groups[k]; !ok {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], f)
+	}
+	out := make([]v1alpha1.Finding, 0, len(order))
+	for _, k := range order {
+		fs := groups[k]
+		// Only "needs <labels>" findings are phrased so that grouping reads
+		// naturally; the rest stay per job.
+		if len(fs) == 1 || !strings.HasPrefix(k.message, "needs ") {
+			out = append(out, fs...)
+			continue
+		}
+		g := fs[0]
+		locs := make([]string, len(fs))
+		for i, f := range fs {
+			locs[i] = f.Location
+		}
+		g.Location = listSome(locs, 4)
+		msg := "need " + strings.TrimPrefix(g.Message, "needs ")
+		msg = strings.ReplaceAll(msg, ", so it ", ", so they ")
+		g.Message = fmt.Sprintf("%d jobs %s", len(fs), msg)
+		g.Fix = ignoreKeyRE.ReplaceAllString(g.Fix, "add these jobs to spec.ignoreJobs")
+		out = append(out, g)
+	}
+	return out
 }

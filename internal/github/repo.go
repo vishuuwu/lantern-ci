@@ -242,14 +242,18 @@ func (c *Client) ActionsPermissions(ctx context.Context) (core.ActionsPolicy, er
 }
 
 // optionalGet GETs a repo sub-resource, reporting false instead of an error
-// when it is forbidden or absent.
+// when it is forbidden, absent, or not applicable. GitHub answers 422 for
+// settings that don't apply to this repository, e.g. the fork PR approval
+// setting of a private repository.
 func (c *Client) optionalGet(ctx context.Context, suffix string, out any) (bool, error) {
 	_, err := c.getJSON(ctx, c.repoPath(suffix), out)
 	var fe *ErrForbidden
+	var ae *APIError
 	switch {
 	case err == nil:
 		return true, nil
-	case errors.As(err, &fe), errors.Is(err, ErrNotFound):
+	case errors.As(err, &fe), errors.Is(err, ErrNotFound),
+		errors.As(err, &ae) && ae.StatusCode == http.StatusUnprocessableEntity:
 		c.log.Debug("actions setting not readable", "path", suffix, "err", err)
 		return false, nil
 	default:
