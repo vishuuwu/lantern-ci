@@ -1,0 +1,4 @@
+# Rendered by lantern.sh from deploy/systemd/lantern.tmpfiles.tmpl.
+# Runtime directory for the control socket. Members of group @@GROUP@@ can use
+# lanternctl; treat that group as Lantern administrators.
+d @@RUN_DIR@@ 0750 @@USER@@ @@GROUP@@ -

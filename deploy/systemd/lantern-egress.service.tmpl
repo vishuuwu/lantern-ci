@@ -1,0 +1,21 @@
+# Rendered by lantern.sh from deploy/systemd/lantern-egress.service.tmpl.
+# Loads the nftables egress policy for the Lantern job network at boot, before
+# lanternd starts any job. See @@LIBDIR@@/docs/security.md.
+[Unit]
+Description=Lantern job network egress firewall (nftables)
+Documentation=file://@@LIBDIR@@/docs/security.md
+After=docker.service network-pre.target
+Wants=network-pre.target
+Before=lanternd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=LANTERN_ENV_FILE=@@ENV_FILE@@
+Environment=LANTERN_CONFIG=@@CONFIG@@
+ExecStart=@@LIBDIR@@/deploy/scripts/egress-firewall.sh apply --yes
+ExecReload=@@LIBDIR@@/deploy/scripts/egress-firewall.sh apply --yes
+ExecStop=@@LIBDIR@@/deploy/scripts/egress-firewall.sh remove --yes
+
+[Install]
+WantedBy=multi-user.target

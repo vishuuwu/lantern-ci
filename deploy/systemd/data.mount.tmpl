@@ -1,0 +1,17 @@
+# Rendered by deploy/scripts/provision-volume.sh.
+# Dedicated XFS volume for Lantern's data dir, with project quotas so every
+# job and cache lease has a hard disk limit and CI can never fill /.
+[Unit]
+Description=Lantern CI data volume (@@WHERE@@)
+Documentation=file://@@LIBDIR@@/docs/install.md
+Before=lanternd.service
+@@EXTRA_UNIT@@
+
+[Mount]
+What=@@WHAT@@
+Where=@@WHERE@@
+Type=xfs
+Options=@@OPTIONS@@
+
+[Install]
+WantedBy=local-fs.target

@@ -1,0 +1,74 @@
+# Rendered by lantern.sh from deploy/systemd/lanternd.service.tmpl.
+# Do not edit the installed copy: change lantern.yaml or lantern.env and run
+# `lantern install` (or `lantern upgrade`) to re-render. For local overrides
+# use `systemctl edit lanternd`.
+[Unit]
+Description=Lantern self-hosted GitHub Actions runner service
+Documentation=file://@@LIBDIR@@/docs/operations.md
+Wants=network-online.target docker.service
+After=network-online.target docker.service lantern-egress.service lantern-mirror.service @@SLICE@@
+RequiresMountsFor=@@DATA_DIR@@
+# Give up after 5 crashes in 10 minutes instead of flapping forever; the
+# unit then sits in "failed" and `lantern status` says why.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=@@SERVICE_TYPE@@
+User=@@USER@@
+Group=@@GROUP@@
+SupplementaryGroups=@@DOCKER_GROUP@@
+Environment=LANTERN_CONFIG=@@CONFIG@@
+# Key that encrypts stored GitHub credentials, exposed to the daemon as
+# $CREDENTIALS_DIRECTORY/@@CRED_KEY_NAME@@ and never written to disk in clear.
+@@CREDENTIAL_DIRECTIVE@@
+ExecStart=@@BINDIR@@/lanternd --config @@CONFIG@@
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=120
+TimeoutStopSec=60
+
+# Job containers are children of dockerd, not of lanternd, and must outlive
+# daemon restarts (they are re-adopted by label on start). KillMode=process
+# guarantees that stopping the daemon never touches anything else.
+KillMode=process
+KillSignal=SIGTERM
+
+# The daemon itself is small and stays in system.slice; only job containers
+# go into @@SLICE@@.
+Slice=system.slice
+MemoryMax=@@DAEMON_MEMORY_MAX@@
+OOMScoreAdjust=-200
+LimitNOFILE=65536
+TasksMax=4096
+
+# Privileges: a dedicated user in the docker group. The extra capabilities
+# let it manage job directories written by container root (DAC/FOWNER/CHOWN)
+# and set XFS project quotas (SYS_ADMIN, required by quotactl).
+AmbientCapabilities=@@DAEMON_CAPS@@
+CapabilityBoundingSet=@@DAEMON_CAPS@@
+NoNewPrivileges=yes
+
+# Hardening.
+ProtectSystem=strict
+ReadWritePaths=@@RW_PATHS@@
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service quotactl
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

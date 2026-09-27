@@ -1,0 +1,34 @@
+# Rendered by lantern.sh from deploy/systemd/lantern.slice.tmpl.
+# Every Lantern job container runs below this slice (docker --cgroup-parent).
+# Values come from lantern.yaml `resources:`; re-run `lantern install` after
+# changing them. Resizing takes effect immediately on `systemctl daemon-reload`
+# and does not disturb running jobs.
+[Unit]
+Description=Lantern CI jobs (shared, low-priority pool)
+Documentation=file://@@LIBDIR@@/docs/operations.md
+Before=slices.target
+
+[Slice]
+# CPU: share the pool, never pin per job. A low weight means production
+# (weight 100) wins under contention while CI still uses idle cores.
+CPUAccounting=yes
+CPUWeight=@@CPU_WEIGHT@@
+AllowedCPUs=@@CPUS@@
+
+# Memory: MemoryHigh equals the admission budget, so the kernel throttles and
+# reclaims CI before the hard cap. No swap: a swapping CI job stalls the host.
+MemoryAccounting=yes
+MemoryHigh=@@MEMORY_HIGH@@
+MemoryMax=@@MEMORY_MAX@@
+MemorySwapMax=0
+
+IOAccounting=yes
+IOWeight=@@IO_WEIGHT@@
+
+TasksAccounting=yes
+TasksMax=@@TASKS_MAX@@
+
+# systemd-oomd kills the worst CI cgroup when the slice stays under memory
+# pressure, long before the global OOM killer would pick a production process.
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=@@OOMD_LIMIT@@
