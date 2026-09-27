@@ -1,0 +1,4 @@
+NAME        GITHUB           PHASE     RUNNING   PENDING   READY     AGE         PROFILE   LABELS                      CUTOVER
+fresh       acme/fresh       Pending   0         0         Unknown   <unknown>   <none>    <none>                      inactive
+notetaker   acme/notetaker   Blocked   2         1         False     7d3h        default   self-hosted, notetaker-ci   inactive
+web         acme/web         Ready     5         0         True      5m0s        default   self-hosted, notetaker-ci   active

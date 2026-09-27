@@ -1,0 +1,59 @@
+Name:          notetaker
+Labels:        team=ml
+Annotations:   <none>
+API Version:   lantern.dev/v1alpha1
+Kind:          Repository
+Generation:    3
+Created:       2026-09-20T09:00:00Z (7d3h ago)
+Spec:
+  GitHub:                acme/notetaker
+  Credential:            notetaker-pat
+  Runner Labels:         self-hosted, notetaker-ci
+  Runner Group:          default
+  Profile:               default
+  Max Concurrent Jobs:   8
+  Image:                 <daemon default>
+  Fork Policy:           deny
+  Cache:                 enabled, max leases <daemon default>, max size 40Gi
+  Canary:                passive, timeout 30m
+  Cutover Variable:      LANTERN_RUNNER
+  Ignored Jobs:          deploy.yml:*
+  Env:                   <none>
+  Suspend:               false
+Status:
+  Phase:                 Blocked
+  Observed Generation:   3
+  Scale Set ID:          17
+  Running Jobs:          2
+  Pending Jobs:          1
+  Cutover Active:        false
+  Last Job:              2026-09-27T11:56:00Z (4m0s ago)
+  Last Preflight:        2026-09-27T11:58:30Z (90s ago)
+  Token Expires:         2026-10-02T12:00:00Z (in 5d)
+Conditions:
+  TYPE                  STATUS   REASON           AGE   MESSAGE
+  CredentialValid       True     TokenValid       7d    Fine-grained token, expires in 5 days.
+  RepoAccessible        True     Accessible       7d    Private repository, default branch main.
+  WorkflowsCompatible   False    UnservedLabels   90s   1 job would queue forever.
+  Ready                 False    Blocked          90s   WorkflowsCompatible is False.
+Findings:
+  Errors (1):
+    [WorkflowsCompatible/UnservedLabel] ci.yml:40 job e2e-gpu
+      runs-on [self-hosted, gpu] matches no runner; the job will queue for 24h.
+      Fix: Add gpu to spec.labels, or add "ci.yml:e2e-gpu" to spec.ignoreJobs.
+  Warnings (1):
+    [CredentialValid/TokenExpiresSoon]
+      The token expires 2026-10-02.
+      Fix: Rotate it and run `lanternctl creds set notetaker-pat --pat-stdin`.
+  Info (1):
+    [WorkflowsCompatible/HostedLabel] lint.yml:8 job lint
+      runs-on ubuntu-latest stays on GitHub.
+Runners:
+  ID                       STATE    JOB      AGE
+  lnt-notetaker-0a1b2c3d   busy     test     3m0s
+  lnt-notetaker-9f8e7d6c   failed   <none>   40m
+Events:
+  TYPE      REASON            AGE   MESSAGE
+  Normal    Applied           7d    Repository created.
+  Warning   InfraFailure      40m   Runner lnt-notetaker-9f8e7d6c exited 66: runner failed to register.
+  Warning   PreflightFailed   90s   WorkflowsCompatible: 1 job would queue forever.

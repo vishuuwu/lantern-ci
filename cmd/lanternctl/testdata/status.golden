@@ -1,0 +1,25 @@
+Version:   v0.1.0
+Started:   2026-09-26T10:00:00Z (26h ago)
+Runtime:   sysbox
+Host:
+  CPUs:              16
+  Memory:            30.0Gi total, 11.5Gi reserved by other services
+  Kernel:            6.8.0
+  Cgroup v2:         yes (docker systemd driver: yes)
+  Docker Runtimes:   runc, sysbox-runc
+  Data Filesystem:   xfs (project quota: yes)
+Budget:
+  Memory:             [########............] 4.0Gi / 10.0Gi reserved (40%)
+  Runners:            [#...................] 3 / 64
+  Disk:               [###########.........] 55% used, 80.0Gi free, 97% inodes free
+  Pressure (avg10):   cpu 12.5%, memory 0.4%, io 3.0%
+  Last Denial:        memory budget (2m0s ago)
+  Runners Per Repo:   notetaker=2, web=1
+Breakers:
+  REPO        STATE   FAILURES   OPENED   RETRY     LAST REASON
+  notetaker   open    3          1        in 4m0s   dockerd did not start within 60s
+Cache:
+  notetaker:   12.0Gi
+  web:         900.0Mi
+Warnings:
+  - docker uses the cgroupfs driver; runners cannot join lantern.slice
