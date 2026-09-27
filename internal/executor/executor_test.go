@@ -804,3 +804,52 @@ func TestRunAdoptsExitedRunnersOnBoot(t *testing.T) {
 	defer h.e.mu.Unlock()
 	require.Empty(t, h.e.reported)
 }
+
+func TestStartRemovesContainerWhenCreateIsCutOff(t *testing.T) {
+	h := newHarness(t, nil)
+	h.docker.failCreateAfterCreate = context.Canceled
+	_, err := h.e.Start(context.Background(), testSpec("lnt-demo-000000c1"))
+	require.ErrorIs(t, err, context.Canceled)
+
+	h.docker.mu.Lock()
+	defer h.docker.mu.Unlock()
+	require.Empty(t, h.docker.containers, "container created by the cut-off call is removed by name")
+}
+
+func TestReconcileReportsNeverStartedContainers(t *testing.T) {
+	h := newHarness(t, nil)
+	h.docker.failStart = errors.New("interrupted")
+	h.docker.failRemove = errors.New("docker busy") // leave the created container behind
+	_, err := h.e.Start(context.Background(), testSpec("lnt-demo-000000c2"))
+	require.Error(t, err)
+	h.docker.failStart, h.docker.failRemove = nil, nil
+
+	h.docker.mu.Lock()
+	require.Len(t, h.docker.containers, 1)
+	for _, c := range h.docker.containers {
+		c.created = h.clock.Now().Add(-neverStartedGrace - time.Minute).Unix()
+	}
+	h.docker.mu.Unlock()
+
+	runExecutor(t, h)
+	info := recvExit(t, h)
+	require.Equal(t, "lnt-demo-000000c2", info.ID)
+	require.True(t, info.Infra, "never reached job-start")
+}
+
+func TestReconcileLeavesFreshlyCreatedContainers(t *testing.T) {
+	h := newHarness(t, nil)
+	h.docker.failStart = errors.New("interrupted")
+	h.docker.failRemove = errors.New("docker busy")
+	_, err := h.e.Start(context.Background(), testSpec("lnt-demo-000000c3"))
+	require.Error(t, err)
+	h.docker.failStart, h.docker.failRemove = nil, nil
+	h.docker.mu.Lock()
+	for _, c := range h.docker.containers {
+		c.created = h.clock.Now().Unix() // a concurrent Start may be about to start it
+	}
+	h.docker.mu.Unlock()
+
+	runExecutor(t, h)
+	requireNoExit(t, h)
+}

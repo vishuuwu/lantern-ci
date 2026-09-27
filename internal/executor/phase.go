@@ -36,6 +36,7 @@ const (
 	ReasonTimeout        = "timeout"
 	ReasonIdleTimeout    = "idle-timeout"
 	ReasonStopped        = "stopped"
+	ReasonNeverStarted   = "never-started"
 	// Other non-zero exits are reported as "exit-<code>".
 )
 
@@ -119,6 +120,9 @@ type exitFacts struct {
 	OOMKilled  bool
 	Phases     phases
 	StopReason string // set when Lantern stopped the runner deliberately
+	// NeverStarted: the container was created but never started (Start was
+	// interrupted), so no runner ever ran.
+	NeverStarted bool
 }
 
 // classify decides the reason and whether the exit counts as an
@@ -129,6 +133,9 @@ func classify(f exitFacts) (reason string, infra bool) {
 		// We stopped it on purpose (timeout, idle, scale-down); whatever code
 		// the runner died with is a consequence, not a fault.
 		return f.StopReason, false
+	}
+	if f.NeverStarted {
+		return ReasonNeverStarted, true
 	}
 	if f.ExitCode == 0 && !f.OOMKilled {
 		return ReasonCompleted, false

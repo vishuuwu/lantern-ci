@@ -11,7 +11,7 @@ SCRIPTS    := lantern.sh $(wildcard deploy/scripts/*.sh) $(wildcard images/runne
 
 export GO
 
-.PHONY: build image test test-integration vet shellcheck lint dist dist-image clean help
+.PHONY: build image test test-integration e2e vet shellcheck lint dist dist-image clean help
 
 help: ## Show targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{ printf "  %-18s %s\n", $$1, $$2 }'
@@ -27,6 +27,9 @@ test: ## Unit tests with the race detector
 
 test-integration: ## Docker integration tests (labels everything dev.lantern.test=1)
 	$(GO) test -race -count=1 -tags integration ./...
+
+e2e: ## End-to-end suite: real docker + lantern-runner:local, fake GitHub (~2-3 min)
+	$(GO) test -tags e2e -count=1 -v ./test/e2e/
 
 vet: ## go vet
 	$(GO) vet ./...

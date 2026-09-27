@@ -111,13 +111,24 @@ func (e *Executor) reconcile(ctx context.Context) error {
 	}
 	e.mu.Unlock()
 
+	now := e.clock.Now()
 	for _, c := range cs {
-		if c.State == container.StateExited || c.State == container.StateDead {
+		switch {
+		case c.State == container.StateExited || c.State == container.StateDead:
+			e.emitExit(ctx, c.ID, c.Labels)
+		case c.State == container.StateCreated && now.Sub(time.Unix(c.Created, 0)) > neverStartedGrace:
+			// Created but never started: Start was interrupted between create
+			// and start. Report it so its reservation is released and it is
+			// removed; it never reached job-start, so it counts as infra.
 			e.emitExit(ctx, c.ID, c.Labels)
 		}
 	}
 	return nil
 }
+
+// neverStartedGrace keeps reconcile away from a container that a concurrent
+// Start has created but not yet started.
+const neverStartedGrace = 2 * time.Minute
 
 // emitExit inspects a dead container, classifies the exit and sends it on
 // Exits exactly once. It blocks until the consumer takes it or ctx ends.
@@ -150,6 +161,7 @@ func (e *Executor) emitExit(ctx context.Context, containerID string, attrs map[s
 func (e *Executor) exitInfo(ctx context.Context, containerID string, attrs map[string]string) (core.ExitInfo, bool) {
 	labels := attrs
 	info := core.ExitInfo{ContainerID: containerID, FinishedAt: e.clock.Now()}
+	neverStarted := false
 
 	c, err := e.docker.ContainerInspect(ctx, containerID)
 	switch {
@@ -162,6 +174,7 @@ func (e *Executor) exitInfo(ctx context.Context, containerID string, attrs map[s
 		}
 		info.ExitCode = c.State.ExitCode
 		info.OOMKilled = c.State.OOMKilled
+		neverStarted = c.State.Status == container.StateCreated
 		if t, err := time.Parse(time.RFC3339Nano, c.State.FinishedAt); err == nil && !t.IsZero() {
 			info.FinishedAt = t
 		}
@@ -187,16 +200,18 @@ func (e *Executor) exitInfo(ctx context.Context, containerID string, attrs map[s
 		ph = phases{}
 	}
 	info.Reason, info.Infra = classify(exitFacts{
-		ExitCode:   info.ExitCode,
-		OOMKilled:  info.OOMKilled,
-		Phases:     ph,
-		StopReason: readStopReason(jobDir),
+		ExitCode:     info.ExitCode,
+		OOMKilled:    info.OOMKilled,
+		Phases:       ph,
+		StopReason:   readStopReason(jobDir),
+		NeverStarted: neverStarted,
 	})
 	return info, true
 }
 
 // watchdog periodically stops runners that exceeded their job timeout or
-// never received a job within IdleTimeout.
+// never received a job within IdleTimeout, and reconciles so that exits the
+// event stream missed and never-started containers are still reported.
 func (e *Executor) watchdog(ctx context.Context) {
 	for {
 		select {
@@ -206,6 +221,9 @@ func (e *Executor) watchdog(ctx context.Context) {
 		}
 		if err := e.sweep(ctx); err != nil && ctx.Err() == nil {
 			e.logger.Warn("watchdog sweep", "err", err)
+		}
+		if err := e.reconcile(ctx); err != nil && ctx.Err() == nil {
+			e.logger.Warn("watchdog reconcile", "err", err)
 		}
 	}
 }

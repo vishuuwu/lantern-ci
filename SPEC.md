@@ -1,6 +1,6 @@
 # Lantern build spec (for implementers)
 
-Read first: `PLAN.md` (what and why), `DECISIONS.md` (ADRs), then the frozen contracts:
+Going live? See `GO-LIVE.md`. Read first: `PLAN.md` (what and why), `DECISIONS.md` (ADRs), then the frozen contracts:
 - `api/v1alpha1/types.go`: the Repository resource
 - `internal/config/config.go`: daemon config (lantern.yaml)
 - `internal/core/core.go`: every interface between packages and which package owns it

@@ -14,6 +14,8 @@ It is built for a host that also does other work:
 
 The design and its trade-offs are in [PLAN.md](PLAN.md) and [DECISIONS.md](DECISIONS.md).
 
+> **Deploying on fastcode-nuc?** Start with [GO-LIVE.md](GO-LIVE.md).
+
 ## Quickstart (5 minutes)
 
 Requirements: Linux with systemd (v247 or later) and cgroup v2, kernel 5.15 or later, Docker Engine using the systemd cgroup driver, and root access through sudo. Run `./lantern.sh doctor` to check a host; it is read-only.

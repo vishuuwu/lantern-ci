@@ -49,6 +49,9 @@ type fakeDocker struct {
 	nextID     int
 
 	failNetCreate, failCreate, failStart, failStop, failRemove, failList error
+	// failCreateAfterCreate creates the container but still returns an error,
+	// like a create call cut off after docker acted on it.
+	failCreateAfterCreate error
 
 	netCreates   []network.CreateOptions
 	stops        []string
@@ -123,6 +126,9 @@ func (f *fakeDocker) ContainerCreate(_ context.Context, cfg *container.Config, h
 	id := fmt.Sprintf("%064x", f.nextID)
 	f.containers[id] = &fakeContainer{id: id, name: name, cfg: cfg, host: host,
 		state: container.State{Status: container.StateCreated}, created: time.Now().Unix()}
+	if f.failCreateAfterCreate != nil {
+		return container.CreateResponse{}, f.failCreateAfterCreate
+	}
 	return container.CreateResponse{ID: id}, nil
 }
 

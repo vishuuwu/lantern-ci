@@ -79,7 +79,14 @@ func (e *Executor) Start(ctx context.Context, spec core.RunnerSpec) (core.Runner
 	fail := func(err error) (core.RunnerHandle, error) {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
-		if cerr := e.cleanup(cctx, containerID, jobDir); cerr != nil {
+		// If create was cut off (e.g. ctx cancelled at shutdown) docker may
+		// still have created the container without us learning its ID; remove
+		// it by name, which is the unique runner ID.
+		ref := containerID
+		if ref == "" {
+			ref = spec.ID
+		}
+		if cerr := e.cleanup(cctx, ref, jobDir); cerr != nil {
 			e.logger.Error("cleanup after failed start", "runner", spec.ID, "err", cerr)
 		}
 		return core.RunnerHandle{}, fmt.Errorf("start runner %s: %w", spec.ID, err)

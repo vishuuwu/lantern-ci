@@ -36,8 +36,21 @@ func (c *Controller) handleExit(ex core.ExitInfo) {
 	r := c.runners[ex.ID]
 	var rs *repoRuntime
 	var api ScaleSetAPI
+	var opened bool
+	reason := ex.Reason
+	if ex.Infra && reason == "" {
+		reason = fmt.Sprintf("exit code %d", ex.ExitCode)
+	}
 	if r != nil {
 		delete(c.runners, ex.ID)
+		// Record the outcome before anything below wakes the pump (exitSig,
+		// ticket release): a pump woken first would see a stale Allow() and
+		// start one more runner into an opening breaker.
+		if ex.Infra {
+			opened = c.deps.Breaker.RecordFailure(r.repo, reason)
+		} else {
+			c.deps.Breaker.RecordSuccess(r.repo)
+		}
 		if rs = c.repos[r.repo]; rs != nil {
 			delete(rs.runners, ex.ID)
 			// A runner that ran (or may have run) a job whose JobCompleted
@@ -88,11 +101,6 @@ func (c *Controller) handleExit(ex core.ExitInfo) {
 
 	name := r.repo
 	if ex.Infra {
-		reason := ex.Reason
-		if reason == "" {
-			reason = fmt.Sprintf("exit code %d", ex.ExitCode)
-		}
-		opened := c.deps.Breaker.RecordFailure(name, reason)
 		when := "before its job started"
 		if r.state == stateBusy {
 			when = fmt.Sprintf("while running job %q", r.jobName)
@@ -108,12 +116,9 @@ func (c *Controller) handleExit(ex core.ExitInfo) {
 		if opened {
 			c.breakerOpened(name, reason)
 		}
-	} else {
-		c.deps.Breaker.RecordSuccess(name)
-		if ex.OOMKilled {
-			c.event(name, core.EventWarning, "JobOOMKilled",
-				"runner %s was OOM-killed while running job %q; consider a larger spec.profile", ex.ID, r.jobName)
-		}
+	} else if ex.OOMKilled {
+		c.event(name, core.EventWarning, "JobOOMKilled",
+			"runner %s was OOM-killed while running job %q; consider a larger spec.profile", ex.ID, r.jobName)
 	}
 	log.Info("runner exited", slog.Int("code", ex.ExitCode), slog.Bool("infra", ex.Infra), slog.Bool("oom", ex.OOMKilled))
 	if rs != nil {
