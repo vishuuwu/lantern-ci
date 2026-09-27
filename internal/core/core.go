@@ -70,7 +70,8 @@ type ExitInfo struct {
 	ExitCode    int
 	OOMKilled   bool
 	// Infra is true when the runner failed for reasons outside the job
-	// (never registered, ENOSPC, image missing, killed by us for timeout).
+	// (never registered, ENOSPC, image missing). Stops Lantern initiates
+	// (timeout, idle-timeout, Stop) are not Infra; see ExitInfo.Reason.
 	// A job whose steps failed exits the runner with code 0 and is NOT Infra.
 	Infra      bool
 	Reason     string
