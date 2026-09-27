@@ -87,7 +87,9 @@ type Settings struct {
 	Runtime  string
 	Warnings []string
 	// ConsoleURL is reported by Status ("" = console disabled).
-	ConsoleURL string
+	ConsoleURL   string
+	MemoryBudget int64
+	MemoryMax    int64
 }
 
 const (
@@ -179,6 +181,8 @@ type repoRuntime struct {
 	defaultBranch string
 	preflighting  bool
 	skipEventAt   map[string]time.Time // job -> last "Skipped job" event
+
+	peaks []int64 // memory peaks of the last jobs, oldest first
 }
 
 type runner struct {
@@ -188,6 +192,7 @@ type runner struct {
 	result       string
 	ticket       core.Ticket
 	hasTicket    bool
+	profile      core.Profile // as admitted: reserve raised to the learned one
 	lease        *core.Lease
 	containerID  string
 	ghRunnerID   int64
@@ -327,6 +332,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		c.newRuntimeLocked(r)
 	}
 	c.mu.Unlock()
+	c.seedPeaks(ctx)
 
 	if err := c.adopt(ctx, repos); err != nil {
 		c.stopRunning()

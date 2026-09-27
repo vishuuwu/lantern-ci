@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,6 +64,8 @@ var (
 // listen time with a bare "invalid argument".
 const maxSocketPathLen = 107
 
+var instancePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
 func (c Config) Validate() error {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
@@ -76,6 +79,9 @@ func (c Config) Validate() error {
 		if f.path != "" && !filepath.IsAbs(f.path) {
 			fail("%s: %q must be an absolute path", f.name, f.path)
 		}
+	}
+	if c.Instance != "" && !instancePattern.MatchString(c.Instance) {
+		fail("instance: %q must be a lowercase DNS label (a-z, 0-9, -)", c.Instance)
 	}
 	if n := len(c.Socket); n > maxSocketPathLen {
 		fail("socket path is %d bytes; unix sockets allow at most %d — use a shorter path such as %s",

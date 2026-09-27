@@ -244,7 +244,10 @@ func (c *Controller) pumpOnce(ctx context.Context, rs *repoRuntime, pc pumpConfi
 			}
 			return retryAt
 		}
-		ticket, dec := c.deps.Admitter.TryAcquire(name, pc.profile, pc.cap)
+		c.mu.Lock()
+		profile := c.effectiveProfileLocked(rs, pc.profile)
+		c.mu.Unlock()
+		ticket, dec := c.deps.Admitter.TryAcquire(name, profile, pc.cap)
 		if !dec.Admitted {
 			c.noteWaiting(rs, dec.Reason)
 			return now.Add(admissionRetry)
@@ -252,7 +255,7 @@ func (c *Controller) pumpOnce(ctx context.Context, rs *repoRuntime, pc pumpConfi
 
 		r := &runner{
 			id: newRunnerID(name), repo: name, state: stateStarting,
-			ticket: ticket, hasTicket: true, createdAt: now,
+			ticket: ticket, hasTicket: true, createdAt: now, profile: profile,
 		}
 		c.mu.Lock()
 		if rs.deleting || c.repos[name] != rs {
@@ -355,7 +358,7 @@ func (c *Controller) startRunner(ctx context.Context, rs *repoRuntime, r *runner
 
 	h, err := c.deps.Executor.Start(ctx, core.RunnerSpec{
 		ID: r.id, RepoName: name, GitHub: pc.repo.Spec.GitHub, JITConfig: jit.EncodedJITConfig,
-		Image: pc.image, Profile: pc.profile, Lease: lease, Env: pc.env,
+		Image: pc.image, Profile: r.profile, Lease: lease, Env: pc.env,
 	})
 	if err != nil {
 		c.startFailed(ctx, rs, r, pc, "starting container", err, true)

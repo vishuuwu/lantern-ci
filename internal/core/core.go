@@ -70,13 +70,11 @@ type ExitInfo struct {
 	ContainerID string
 	ExitCode    int
 	OOMKilled   bool
-	// Infra is true when the runner failed for reasons outside the job
-	// (never registered, ENOSPC, image missing). Stops Lantern initiates
-	// (timeout, idle-timeout, Stop) are not Infra; see ExitInfo.Reason.
-	// A job whose steps failed exits the runner with code 0 and is NOT Infra.
-	Infra      bool
-	Reason     string
-	FinishedAt time.Time
+	Infra       bool
+	Reason      string
+	FinishedAt  time.Time
+	MemoryPeak  int64
+	LastPhase   string
 }
 
 // Lease is an exclusive warm-cache directory.
@@ -106,6 +104,7 @@ type Decision struct {
 type BudgetSnapshot struct {
 	MemoryBudget   int64          `json:"memoryBudget"`
 	MemoryReserved int64          `json:"memoryReserved"`
+	MemoryInUse    int64          `json:"memoryInUse,omitempty"`
 	Runners        int            `json:"runners"`
 	MaxRunners     int            `json:"maxRunners"`
 	DiskUsedPct    float64        `json:"diskUsedPct"`
@@ -363,7 +362,9 @@ type RunnerRecord struct {
 	// JobResult is GitHub's lower-cased conclusion from JobCompleted
 	// ("succeeded", "failed", "canceled", "skipped", ...); "" until the
 	// completion arrives.
-	JobResult string `json:"jobResult,omitempty"`
+	JobResult  string `json:"jobResult,omitempty"`
+	MemoryPeak int64  `json:"memoryPeak,omitempty"`
+	OOMKilled  bool   `json:"oomKilled,omitempty"`
 }
 
 type EventType string

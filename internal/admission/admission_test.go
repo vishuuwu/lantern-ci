@@ -502,3 +502,64 @@ func TestConcurrentAcquireRelease(t *testing.T) {
 	require.Zero(t, snap.Runners)
 	require.Empty(t, snap.PerRepo)
 }
+
+type memProbe struct {
+	*fakeProbe
+	used int64
+	err  error
+}
+
+func (m *memProbe) SliceMemoryUsage() (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.used, m.err
+}
+
+func TestMemoryInUse(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		used       int64
+		err        error
+		reserve    int64 // Gi
+		wantReason string
+	}{
+		{name: "room on paper and in use", used: 3 * gi, reserve: 2},
+		{name: "exactly fits", used: 8 * gi, reserve: 2},
+		{name: "burst jobs fill the slice", used: 9 * gi, reserve: 2, wantReason: "memory in use: 9Gi used + 2Gi > 10Gi"},
+		{name: "reading unavailable: reservations only", err: errors.New("no slice"), reserve: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &memProbe{fakeProbe: healthyProbe(), used: tc.used, err: tc.err}
+			clk := &fakeClock{t: time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)}
+			reg := prometheus.NewRegistry()
+			a, err := New(limits(), p, Options{Now: clk.Now, Registerer: reg}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			require.NoError(t, err)
+			h := harness{a: a, clock: clk, reg: reg}
+
+			_, dec := a.TryAcquire("repo", profile(tc.reserve), 0)
+			if tc.wantReason == "" {
+				require.True(t, dec.Admitted, dec.Reason)
+				return
+			}
+			require.False(t, dec.Admitted)
+			require.Equal(t, tc.wantReason, dec.Reason)
+			require.Equal(t, 1.0, h.metric(t, "lantern_admission_denials_total", "reason", "memory_in_use"))
+			require.Equal(t, float64(tc.used), h.metric(t, "lantern_memory_in_use_bytes"))
+			require.Equal(t, tc.used, a.Snapshot().MemoryInUse)
+
+			p.mu.Lock()
+			p.used = 1 * gi
+			p.mu.Unlock()
+			clk.Advance(3 * time.Second)
+			_, dec = a.TryAcquire("repo", profile(tc.reserve), 0)
+			require.True(t, dec.Admitted, dec.Reason)
+		})
+	}
+}
+
+func TestMemoryInUseWithoutCapability(t *testing.T) {
+	h := newHarness(t, limits(), healthyProbe())
+	_, dec := h.a.TryAcquire("repo", profile(10), 0)
+	require.True(t, dec.Admitted, dec.Reason)
+	require.Zero(t, h.a.Snapshot().MemoryInUse)
+}

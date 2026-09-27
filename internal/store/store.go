@@ -291,18 +291,21 @@ func (s *Store) PutRunner(ctx context.Context, r core.RunnerRecord) error {
 		}
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO runners (id, repo, container_id, lease_id, ticket_mem, state, job_id, job_name,
-			                     workflow_ref, created, started, finished, exit_code, infra, reason, job_result)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			                     workflow_ref, created, started, finished, exit_code, infra, reason, job_result,
+			                     memory_peak, oom_killed)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				repo = excluded.repo, container_id = excluded.container_id, lease_id = excluded.lease_id,
 				ticket_mem = excluded.ticket_mem, state = excluded.state, job_id = excluded.job_id,
 				job_name = excluded.job_name, workflow_ref = excluded.workflow_ref, created = excluded.created,
 				started = excluded.started, finished = excluded.finished, exit_code = excluded.exit_code,
 				infra = excluded.infra, reason = excluded.reason,
-				job_result = CASE WHEN excluded.job_result != '' THEN excluded.job_result ELSE runners.job_result END`,
+				job_result = CASE WHEN excluded.job_result != '' THEN excluded.job_result ELSE runners.job_result END,
+				memory_peak = max(excluded.memory_peak, runners.memory_peak),
+				oom_killed = max(excluded.oom_killed, runners.oom_killed)`,
 			r.ID, r.RepoName, r.ContainerID, r.LeaseID, r.TicketMem, r.State, r.JobID, r.JobName,
 			r.WorkflowRef, r.CreatedAt.UnixNano(), nanos(r.StartedAt), nanos(r.FinishedAt), r.ExitCode, r.Infra, r.Reason,
-			r.JobResult)
+			r.JobResult, r.MemoryPeak, r.OOMKilled)
 		if err != nil {
 			return fmt.Errorf("store: put runner %s: %w", r.ID, err)
 		}
@@ -311,7 +314,7 @@ func (s *Store) PutRunner(ctx context.Context, r core.RunnerRecord) error {
 }
 
 const runnerColumns = `id, repo, container_id, lease_id, ticket_mem, state, job_id, job_name,
-	workflow_ref, created, started, finished, exit_code, infra, reason, job_result`
+	workflow_ref, created, started, finished, exit_code, infra, reason, job_result, memory_peak, oom_killed`
 
 // ListRunners returns runners ordered by creation time. With activeOnly,
 // finished (done/failed) runners are omitted.
@@ -333,7 +336,8 @@ func (s *Store) ListRunners(ctx context.Context, activeOnly bool) ([]core.Runner
 			started, finished, exitRaw sql.NullInt64
 		)
 		if err := rows.Scan(&r.ID, &r.RepoName, &r.ContainerID, &r.LeaseID, &r.TicketMem, &r.State, &r.JobID,
-			&r.JobName, &r.WorkflowRef, &created, &started, &finished, &exitRaw, &r.Infra, &r.Reason, &r.JobResult); err != nil {
+			&r.JobName, &r.WorkflowRef, &created, &started, &finished, &exitRaw, &r.Infra, &r.Reason, &r.JobResult,
+			&r.MemoryPeak, &r.OOMKilled); err != nil {
 			return nil, fmt.Errorf("store: list runners: %w", err)
 		}
 		r.CreatedAt = time.Unix(0, created).UTC()
@@ -376,10 +380,11 @@ func (s *Store) FinishRunner(ctx context.Context, id string, exit core.ExitInfo)
 		var repo string
 		err := tx.QueryRowContext(ctx, `
 			UPDATE runners SET state = ?, finished = ?, exit_code = ?, infra = ?, reason = ?,
-				container_id = CASE WHEN ? != '' THEN ? ELSE container_id END
+				container_id = CASE WHEN ? != '' THEN ? ELSE container_id END,
+				memory_peak = max(?, memory_peak), oom_killed = ?
 			WHERE id = ? RETURNING repo`,
 			state, finished.UnixNano(), exit.ExitCode, exit.Infra, exit.Reason,
-			exit.ContainerID, exit.ContainerID, id).Scan(&repo)
+			exit.ContainerID, exit.ContainerID, exit.MemoryPeak, exit.OOMKilled, id).Scan(&repo)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("runner %q: %w", id, core.ErrNotFound)
 		}

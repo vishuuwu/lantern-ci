@@ -8,11 +8,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/system"
@@ -223,7 +225,7 @@ func TestStartSuccess(t *testing.T) {
 	}, cfg.Env)
 	require.Equal(t, map[string]string{
 		LabelManaged: "true", LabelRunner: spec.ID, LabelRepo: "demo",
-		LabelCreated: fmt.Sprint(h.clock.Now().Unix()), LabelTimeout: "3600", "extra": "x",
+		LabelCreated: fmt.Sprint(h.clock.Now().Unix()), LabelTimeout: "3600", LabelInstance: DefaultInstance, "extra": "x",
 	}, cfg.Labels)
 
 	require.Equal(t, map[string]string{
@@ -673,7 +675,7 @@ func TestRunEmitsClassifiedExits(t *testing.T) {
 	stream.msgs <- h.docker.exit(ok.ContainerID, 0, false)
 	info := recvExit(t, h)
 	require.Equal(t, core.ExitInfo{ID: ok.ID, RepoName: "demo", ContainerID: ok.ContainerID, ExitCode: 0,
-		Reason: ReasonCompleted, FinishedAt: time.Unix(1_700_000_000, 0).UTC()}, info)
+		Reason: ReasonCompleted, FinishedAt: time.Unix(1_700_000_000, 0).UTC(), LastPhase: PhaseJobDone}, info)
 
 	stream.msgs <- h.docker.exit(oom.ContainerID, 137, true)
 	info = recvExit(t, h)
@@ -725,8 +727,6 @@ func TestRunWatchdogTimeoutIsNotInfra(t *testing.T) {
 
 func TestRunReconnectsAndReconciles(t *testing.T) {
 	h := newHarness(t, nil)
-	// The second stream is consumed by the reconnect attempt whose reconcile
-	// fails; the third is the one that finally stays up.
 	first, third := newFakeStream(), newFakeStream()
 	h.docker.streams <- first
 	h.docker.streams <- newFakeStream()
@@ -852,4 +852,154 @@ func TestReconcileLeavesFreshlyCreatedContainers(t *testing.T) {
 
 	runExecutor(t, h)
 	requireNoExit(t, h)
+}
+
+type fakePeaks struct {
+	mu    sync.Mutex
+	peaks map[string]int64 // container ID -> memory.peak; absent = cgroup gone
+}
+
+func (f *fakePeaks) read(id string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.peaks[id]
+	if !ok {
+		return 0, errors.New("cgroup not found")
+	}
+	return v, nil
+}
+
+func (f *fakePeaks) set(id string, v int64, alive bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !alive {
+		delete(f.peaks, id)
+		return
+	}
+	f.peaks[id] = v
+}
+
+func TestMemoryPeakSampledWhileRunning(t *testing.T) {
+	fp := &fakePeaks{peaks: map[string]int64{}}
+	h := newHarness(t, func(o *Options) { o.MemoryPeak = fp.read })
+	stream := newFakeStream()
+	h.docker.streams <- stream
+	ctx := context.Background()
+
+	done, err := h.e.Start(ctx, testSpec("lnt-demo-000000p1"))
+	require.NoError(t, err)
+	oom, err := h.e.Start(ctx, testSpec("lnt-demo-000000p2"))
+	require.NoError(t, err)
+	short, err := h.e.Start(ctx, testSpec("lnt-demo-000000p3"))
+	require.NoError(t, err)
+	ts := h.clock.Now().Unix()
+	writePhase(t, h, done.ID, fmt.Sprintf("%[1]d boot\n%[1]d dockerd-ready\n%[1]d runner-start\n%[1]d job-start\n%[1]d job-done\n", ts))
+	writePhase(t, h, oom.ID, fmt.Sprintf("%[1]d boot\n%[1]d dockerd-ready\n%[1]d runner-start\n%[1]d job-start\n", ts))
+
+	fp.set(done.ContainerID, 3<<30, true)
+	fp.set(oom.ContainerID, 2<<30, true)
+	require.NoError(t, h.e.sweep(ctx))
+	fp.set(done.ContainerID, 1<<30, true) // a lower reading never lowers the peak
+	require.NoError(t, h.e.sweep(ctx))
+
+	runExecutor(t, h)
+
+	fp.set(done.ContainerID, 0, false)
+	stream.msgs <- h.docker.exit(done.ContainerID, 0, false)
+	info := recvExit(t, h)
+	require.Equal(t, int64(3<<30), info.MemoryPeak)
+	require.Equal(t, PhaseJobDone, info.LastPhase)
+
+	fp.set(oom.ContainerID, 4080218931, true)
+	stream.msgs <- events.Message{Type: events.ContainerEventType, Action: events.ActionOOM,
+		Actor: events.Actor{ID: oom.ContainerID, Attributes: map[string]string{LabelRunner: oom.ID}}}
+	waitFor(t, "oom event sampled", func() bool {
+		h.e.mu.Lock()
+		defer h.e.mu.Unlock()
+		return h.e.peaks[oom.ContainerID] == 4080218931
+	})
+	fp.set(oom.ContainerID, 0, false)
+	stream.msgs <- h.docker.exit(oom.ContainerID, 137, true)
+	info = recvExit(t, h)
+	require.True(t, info.OOMKilled)
+	require.Equal(t, int64(4080218931), info.MemoryPeak)
+	require.Equal(t, PhaseJobStart, info.LastPhase)
+
+	stream.msgs <- h.docker.exit(short.ContainerID, 66, false)
+	info = recvExit(t, h)
+	require.Zero(t, info.MemoryPeak)
+	require.Empty(t, info.LastPhase)
+
+	h.e.mu.Lock()
+	defer h.e.mu.Unlock()
+	require.Empty(t, h.e.peaks, "samples are dropped once the exit is reported")
+}
+
+func TestPhasesLast(t *testing.T) {
+	for _, tc := range []struct{ file, want string }{
+		{"", ""},
+		{"1 boot\n", PhaseBoot},
+		{"1 boot\n2 dockerd-ready\n", PhaseDockerdReady},
+		{"1 boot\n2 runner-start\n", PhaseRunnerStart}, // runtime none: no dockerd
+		{"1 boot\n2 dockerd-ready\n3 runner-start\n4 job-start x\n5 job-done\n6 exit 0\n", PhaseJobDone},
+	} {
+		require.Equal(t, tc.want, parsePhases([]byte(tc.file)).last(), tc.file)
+	}
+}
+
+func TestInstanceScoping(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, func(o *Options) { o.Instance = "prod" })
+	other, err := newExecutor(Options{JobsDir: h.jobs, Instance: "e2e-1234", IdleTimeout: time.Minute}, h.docker, h.quota, h.clock, testLogger())
+	require.NoError(t, err)
+	legacy, err := newExecutor(Options{JobsDir: h.jobs}, h.docker, h.quota, h.clock, testLogger())
+	require.NoError(t, err)
+
+	mine, err := h.e.Start(ctx, testSpec("lnt-demo-000000i1"))
+	require.NoError(t, err)
+	theirs, err := other.Start(ctx, testSpec("lnt-demo-000000i2"))
+	require.NoError(t, err)
+	old, err := legacy.Start(ctx, testSpec("lnt-demo-000000i3"))
+	require.NoError(t, err)
+	require.Equal(t, "e2e-1234", h.docker.container(theirs.ID).cfg.Labels[LabelInstance])
+	h.docker.mu.Lock()
+	delete(h.docker.lookup(old.ID).cfg.Labels, LabelInstance) // created before the label existed
+	h.docker.mu.Unlock()
+
+	ids := func(e *Executor) []string {
+		hs, err := e.List(ctx)
+		require.NoError(t, err)
+		var out []string
+		for _, h := range hs {
+			out = append(out, h.ID)
+		}
+		return out
+	}
+	require.Equal(t, []string{mine.ID}, ids(h.e))
+	require.Equal(t, []string{theirs.ID}, ids(other))
+	require.Equal(t, []string{old.ID}, ids(legacy), "unlabelled containers belong to the default instance")
+
+	require.ErrorContains(t, h.e.Stop(ctx, theirs.ID, time.Second), `belongs to lantern instance "e2e-1234"`)
+	require.Error(t, h.e.Remove(ctx, old.ID))
+	require.Empty(t, h.docker.stops)
+
+	// Idle for longer than every IdleTimeout: each sweep stops only its own.
+	h.clock.Advance(time.Hour)
+	require.NoError(t, other.sweep(ctx))
+	require.Equal(t, []string{theirs.ContainerID}, h.docker.stops)
+
+	// Exits of other instances' containers are never reported.
+	stream := newFakeStream()
+	h.docker.streams <- stream
+	runExecutor(t, h)
+	stream.msgs <- h.docker.exit(old.ContainerID, 0, false)
+	stream.msgs <- h.docker.exit(mine.ContainerID, 0, false)
+	info := recvExit(t, h)
+	require.Equal(t, mine.ID, info.ID)
+	requireNoExit(t, h)
+}
+
+func TestInstanceMustBeALabel(t *testing.T) {
+	_, err := newExecutor(Options{JobsDir: t.TempDir(), Instance: "Bad Name"}, newFakeDocker(), newFakeQuota(), nil, testLogger())
+	require.ErrorContains(t, err, "instance")
 }

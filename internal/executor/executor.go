@@ -42,7 +42,13 @@ const (
 	LabelLease   = "dev.lantern.lease"
 	LabelCreated = "dev.lantern.created"
 	LabelTimeout = "dev.lantern.timeout" // seconds; absent or 0 = none
+	// LabelInstance names the daemon that owns the container; absent means
+	// DefaultInstance (containers created before the label existed).
+	LabelInstance = "dev.lantern.instance"
 )
+
+// DefaultInstance is used when Options.Instance is empty.
+const DefaultInstance = "default"
 
 // Runtime modes accepted in Options.Runtime; ResolvedRuntime returns one of
 // the last three.
@@ -97,7 +103,11 @@ type Options struct {
 	// MaxJobDuration applies when a profile has no Timeout. 0 = none.
 	MaxJobDuration time.Duration
 	// ExtraEnv is added to every runner; repo env overrides it.
-	ExtraEnv map[string]string
+	ExtraEnv   map[string]string
+	MemoryPeak func(containerID string) (int64, error)
+	// Instance scopes every list, event and stop to containers labelled with
+	// it. "" = DefaultInstance.
+	Instance string
 }
 
 // Clock abstracts time for the watchdog and reconnect backoff.
@@ -151,6 +161,7 @@ type Executor struct {
 	warnings     []string
 	reported     map[string]struct{} // container IDs whose exit was emitted
 	stopping     map[string]struct{} // runner IDs the watchdog is stopping
+	peaks        map[string]int64    // container ID -> highest memory.peak seen
 }
 
 var _ core.Executor = (*Executor)(nil)
@@ -196,6 +207,12 @@ func newExecutor(opts Options, api dockerAPI, quota core.Quota, clock Clock, log
 	if opts.Network == "" {
 		opts.Network = DefaultNetwork
 	}
+	if opts.Instance == "" {
+		opts.Instance = DefaultInstance
+	}
+	if err := validateRunnerID(opts.Instance); err != nil {
+		return nil, fmt.Errorf("executor: instance: %w", err)
+	}
 	if opts.StopGrace <= 0 {
 		opts.StopGrace = defaultStopGrace
 	}
@@ -218,6 +235,7 @@ func newExecutor(opts Options, api dockerAPI, quota core.Quota, clock Clock, log
 		watchdogInterval: defaultWatchdogInterval,
 		reported:         map[string]struct{}{},
 		stopping:         map[string]struct{}{},
+		peaks:            map[string]int64{},
 	}, nil
 }
 
@@ -260,3 +278,11 @@ func validateRunnerID(id string) error {
 }
 
 func (e *Executor) jobDir(id string) string { return filepath.Join(e.opts.JobsDir, id) }
+
+func (e *Executor) owns(labels map[string]string) bool {
+	inst, ok := labels[LabelInstance]
+	if !ok || inst == "" {
+		return e.opts.Instance == DefaultInstance
+	}
+	return inst == e.opts.Instance
+}

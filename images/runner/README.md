@@ -30,30 +30,40 @@ runners work without changes.
 
 1. It appends `<unix-ts> <phase> [detail]` lines to `/lantern/phase`: `boot`,
    `dockerd-ready`, `runner-start`, `job-start <job name>`, `job-done`, and
-   `exit <code>`.
+   `exit <code>`, plus `cache-pruned <bytes>` when it had to free space.
 2. It validates the environment and exits with 64 if something is wrong.
    `ACTIONS_RUNNER_INPUT_JITCONFIG` and `LANTERN_RUNNER_ID` are required.
 3. It hands the top level of the mounted `_work`, `~/.cache` and tool cache
    directories to `runner`. This is not recursive: lease contents already
    belong to uid 1001.
-4. It exits with 67 when less than 1 GiB is free on `_work`, or on the Docker
-   data-root when dockerd is started. Set `LANTERN_MIN_FREE_BYTES` to change
-   the threshold.
+4. It exits with 67 when less than 1 GiB is free on `_work`. Set
+   `LANTERN_MIN_FREE_BYTES` to change that threshold.
 5. With `LANTERN_DOCKERD=1` it starts `dockerd` on `/var/lib/docker`.
    `LANTERN_REGISTRY_MIRROR` adds `--registry-mirror` and
    `LANTERN_DOCKERD_ARGS` adds more flags (split on whitespace). The log goes
    to `/lantern/dockerd.log`, capped at 10 MiB (`LANTERN_DOCKERD_LOG_MAX_BYTES`).
-   If `docker info` doesn't answer within 60 s, it exits with 65.
-6. It runs `run.sh --jitconfig …` as `runner`. The JIT config is removed from
+   If `docker info` doesn't answer within 60 s, it exits with 65 (67 if the
+   data-root is short of space, which is usually why).
+6. Once dockerd is up it checks the Docker data-root, usually a warm cache
+   lease that earlier jobs of the repository filled. With less than
+   `LANTERN_CACHE_MIN_FREE` bytes free (default: 25% of the data-root's
+   filesystem, i.e. the lease quota, or 4 GiB, whichever is smaller) it
+   prunes the job's own inner daemon, never anything outside the container:
+   `docker builder prune -af --keep-storage <half the data-root>`, then
+   `docker image prune -af --filter until=72h`, then, if still short,
+   `docker system prune -af`. It logs what each step freed and appends
+   `cache-pruned <bytes>` to the phase file. Only if the data-root is still
+   short does it exit with 67.
+7. It runs `run.sh --jitconfig …` as `runner`. The JIT config is removed from
    the environment first, so neither dockerd nor the job steps inherit it. A
    background loop watches `_diag/` for `Running job:` or a `Worker_*.log` and
    records `job-start`.
-7. It exits with 66 when the runner stops before a job starts without being
+8. It exits with 66 when the runner stops before a job starts without being
    asked to. `run.sh` turns every listener error into exit code 0, so an
    unrequested early stop is the only reliable sign of a failed registration.
    After a job, the runner's own exit code is passed through, and 0 means the
    job ran, whatever its result.
-8. On SIGTERM (sent through `docker run --init`) it forwards the signal to the
+9. On SIGTERM (sent through `docker run --init`) it forwards the signal to the
    runner, waits for it, and then stops dockerd cleanly (inner containers get
    10 s).
 
@@ -74,6 +84,10 @@ images/runner/build.sh -- --no-cache          # extra docker build flags after -
 
 Point `runner.image` in `lantern.yaml` (or `spec.image` on a Repository) at
 the tag you want.
+
+Entrypoint changes only reach runners after a rebuild. On an installed host,
+run `lantern.sh install --rebuild-image` (it rebuilds `lantern-runner:local`
+and the dated tag); runners started afterwards use the new image.
 
 ## Extending
 

@@ -147,6 +147,7 @@ _resolve_with_lanternd() {
 		[NETWORK]='.network // .runner.network // .Runner.Network'
 		[REGISTRY_MIRROR]='.registryMirror // .runner.registryMirror // .Runner.RegistryMirror'
 		[RUNNER_IMAGE]='.image // .runner.image // .Runner.Image'
+		[INSTANCE]='.instance // .Instance'
 	)
 	for k in "${!q[@]}"; do
 		expr="${q[$k]}"
@@ -173,6 +174,7 @@ _resolve_fallback() {
 	RV[NETWORK]="$(yaml_get "$src" runner.network)"
 	RV[REGISTRY_MIRROR]="$(yaml_get "$src" runner.registryMirror)"
 	RV[RUNNER_IMAGE]="$(yaml_get "$src" runner.image)"
+	RV[INSTANCE]="$(yaml_get "$src" instance)"
 	reserved="$(yaml_get "$src" resources.reservedCPUs)"
 
 	: "${RV[SLICE]:=lantern.slice}"
@@ -237,6 +239,7 @@ resolve_config() {
 	: "${RV[REPOS_DIR]:=$LANTERN_ETC_DIR/repos.d}"
 	: "${RV[STATE_DB]:=${RV[DATA_DIR]}/state.db}"
 	: "${RV[NETWORK]:=lantern}"
+	: "${RV[INSTANCE]:=default}"
 	: "${RV[RUNNER_IMAGE]:=$LANTERN_RUNNER_IMAGE}"
 
 	budget="$(to_bytes "${RV[MEMORY_BUDGET]}")" || die "cannot parse memoryBudget '${RV[MEMORY_BUDGET]}'"

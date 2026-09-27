@@ -214,6 +214,7 @@ func (s *fakeStore) FinishRunner(_ context.Context, id string, exit core.ExitInf
 	t := exit.FinishedAt
 	code := exit.ExitCode
 	r.FinishedAt, r.ExitCode, r.Infra, r.Reason = &t, &code, exit.Infra, exit.Reason
+	r.MemoryPeak, r.OOMKilled = exit.MemoryPeak, exit.OOMKilled
 	r.State = "done"
 	if exit.Infra {
 		r.State = "failed"
@@ -576,6 +577,7 @@ type fakeCache struct {
 	reclaimCalls int
 	gcTargets    []int64
 	limits       map[string][2]int64
+	pruned       []string
 }
 
 func newFakeCache() *fakeCache {
@@ -594,6 +596,14 @@ func (c *fakeCache) Release(_ context.Context, l *core.Lease, healthy bool) erro
 	defer c.mu.Unlock()
 	c.released[l.ID]++
 	c.healthy[l.ID] = healthy
+	return nil
+}
+
+func (c *fakeCache) ReleasePruned(_ context.Context, l *core.Lease) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.released[l.ID]++
+	c.pruned = append(c.pruned, l.ID)
 	return nil
 }
 

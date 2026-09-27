@@ -59,3 +59,20 @@ Additive changes to the frozen contracts (`api/v1alpha1`, `internal/config/confi
 - **Added by:** job-result workstream.
 - **What:** `ReadManifests` wraps it when a directory holds no `.yaml`/`.yml`/`.json` files; the message is unchanged.
 - **Why:** lanternd's boot-time `reposDir` apply logs an empty `repos.d` (the packaged default) at debug instead of warning "repos dir unreadable" on every start; real read errors still warn.
+
+## Burstable memory, learned reservations, cache self-heal
+- **Added by:** memory/cache workstream.
+- **internal/core:** `ExitInfo.MemoryPeak` (bytes, cgroup `memory.peak` sampled while the container ran; 0 = unknown) and `ExitInfo.LastPhase` (furthest protocol phase reached). `RunnerRecord.MemoryPeak` (`memoryPeak`) and `RunnerRecord.OOMKilled` (`oomKilled`). `BudgetSnapshot.MemoryInUse` (`memoryInUse`).
+- **api/v1alpha1:** `RepositoryStatus.MemoryReserve` (`memoryReserve`, bytes): the reservation admission uses for the repository's jobs (profile reserve, raised to clamp(p90 of the last 10 job peaks × 1.2, reserve, min(limit, budget))).
+- **internal/store:** migration `0003_memory_peak.sql` adds `runners.memory_peak` and `runners.oom_killed`; `FinishRunner` sets them, `PutRunner` never lowers them.
+- **Optional capabilities (type assertion, interfaces unchanged):** `admission.SliceMemoryProber` (`SliceMemoryUsage() (int64, error)`, implemented by `hostinfo.Probe`); admission also refuses with reason "memory in use" when the slice's working set plus the new reservation exceeds the budget. `CacheStore.ReleasePruned(ctx, *Lease) error` (internal/cache): the controller uses it instead of an unhealthy release for an out-of-disk exit before `dockerd-ready`.
+- **executor.Options.MemoryPeak** (`func(containerID) (int64, error)`, wired to `hostinfo.Probe.ContainerMemoryPeak`).
+- **internal/config:** a profile's `memoryLimit` "" now means `resources.memoryMax`; the built-in profiles set none.
+- **Runner protocol:** `LANTERN_CACHE_MIN_FREE`, the informational `cache-pruned <bytes>` phase, and exit 67 for a dockerd that fails on a full data-root (SPEC.md).
+- **Why:** jobs were OOM-killed at a 4Gi container limit while the slice had room, and cache leases (quota = repo cap / leases) filled, made every runner exit 67 and were deleted.
+
+## Daemon instances
+- **Added by:** memory/cache workstream (requested after a production lanternd saw e2e runner containers).
+- **internal/config:** `Config.Instance` (`instance`, default `default`, a DNS label) → `Resolved.Instance`; `lanternd config resolve --json` gains `instance` (additive).
+- **internal/executor:** `Options.Instance`, `LabelInstance` (`dev.lantern.instance`), `DefaultInstance`. Every runner carries the label; `List`, the event stream, the watchdog sweep, reconcile and `Stop`/`Remove` ignore containers of other instances. Unlabelled (pre-upgrade) containers belong to `default`, so an upgraded daemon still adopts them.
+- **Why:** a second daemon (the e2e suite) on the same docker host must not be seen, reaped or stopped by production, and vice versa.

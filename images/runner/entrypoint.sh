@@ -23,6 +23,10 @@ readonly DOCKERD_TIMEOUT_SECONDS=60
 readonly DOCKERD_STOP_SECONDS=20
 readonly DOCKERD_LOG_MAX_BYTES=${LANTERN_DOCKERD_LOG_MAX_BYTES:-10485760}
 readonly MIN_FREE_BYTES=${LANTERN_MIN_FREE_BYTES:-1073741824}
+# "" = min(25% of the data-root's filesystem, 4 GiB).
+readonly CACHE_MIN_FREE=${LANTERN_CACHE_MIN_FREE:-}
+readonly CACHE_MIN_FREE_CAP=$((4 << 30))
+readonly PRUNE_TIMEOUT_SECONDS=600
 
 readonly EX_CONFIG=64
 readonly EX_DOCKERD=65
@@ -106,6 +110,10 @@ validate() {
 			exit "$EX_CONFIG"
 		fi
 	done
+	if [[ -n $CACHE_MIN_FREE && ! $CACHE_MIN_FREE =~ ^[0-9]+$ ]]; then
+		log "LANTERN_CACHE_MIN_FREE must be a byte count"
+		exit "$EX_CONFIG"
+	fi
 	if [[ ! -x $RUNNER_HOME/run.sh ]]; then
 		log "$RUNNER_HOME/run.sh not found; is this a lantern runner image?"
 		exit "$EX_CONFIG"
@@ -124,13 +132,71 @@ validate() {
 	fi
 }
 
+# df_bytes FIELD PATH; under an XFS project quota df reports the quota.
+df_bytes() {
+	df --output="$1" -B1 "$2" | tail -n 1 | tr -d '[:space:]'
+}
+
 check_disk() {
-	local path=$1 avail
-	avail=$(df --output=avail -B1 "$path" | tail -n 1 | tr -d '[:space:]')
-	if ((avail < MIN_FREE_BYTES)); then
-		log "only $avail bytes free on $path (need $MIN_FREE_BYTES)"
+	local path=$1 need=${2:-$MIN_FREE_BYTES} avail
+	avail=$(df_bytes avail "$path")
+	if ((avail < need)); then
+		log "only $avail bytes free on $path (need $need)"
 		exit "$EX_NODISK"
 	fi
+}
+
+docker_min_free() {
+	if [[ -n $CACHE_MIN_FREE ]]; then
+		echo "$CACHE_MIN_FREE"
+		return
+	fi
+	local quarter
+	quarter=$(($(df_bytes size "$DOCKER_DATA_ROOT") / 4))
+	echo $((quarter < CACHE_MIN_FREE_CAP ? quarter : CACHE_MIN_FREE_CAP))
+}
+
+# Docker 28 renamed --keep-storage to --reserved-space.
+builder_prune() {
+	as_root timeout "$PRUNE_TIMEOUT_SECONDS" docker builder prune -af --keep-storage "$1" >/dev/null 2>&1 ||
+		as_root timeout "$PRUNE_TIMEOUT_SECONDS" docker builder prune -af --reserved-space "$1" >/dev/null 2>&1 ||
+		log "docker builder prune failed"
+}
+
+# free_docker_space prunes the inner dockerd (never anything outside this
+# container) when the data-root, usually a warm cache lease, is short of space.
+free_docker_space() {
+	local need=$1 before avail size step
+	before=$(df_bytes avail "$DOCKER_DATA_ROOT")
+	if ((before >= need)); then
+		return 0
+	fi
+	size=$(df_bytes size "$DOCKER_DATA_ROOT")
+	log "only $before bytes free on $DOCKER_DATA_ROOT (want $need); pruning this job's docker cache"
+	for step in builder images system; do
+		case $step in
+		builder) builder_prune $((size / 2)) ;;
+		images)
+			as_root timeout "$PRUNE_TIMEOUT_SECONDS" docker image prune -af --filter until=72h >/dev/null 2>&1 ||
+				log "docker image prune failed"
+			;;
+		system)
+			as_root timeout "$PRUNE_TIMEOUT_SECONDS" docker system prune -af >/dev/null 2>&1 ||
+				log "docker system prune failed"
+			;;
+		esac
+		avail=$(df_bytes avail "$DOCKER_DATA_ROOT")
+		log "after $step prune: $avail bytes free"
+		if ((avail >= need)); then
+			break
+		fi
+	done
+	local freed=$((avail - before))
+	if ((freed < 0)); then
+		freed=0
+	fi
+	log "freed $freed bytes on $DOCKER_DATA_ROOT"
+	phase "cache-pruned $freed"
 }
 
 # fix_ownership hands mounted directories to the runner user. It is
@@ -196,16 +262,28 @@ start_dockerd() {
 			dockerd_pid=""
 			log "dockerd exited during startup; last log lines:"
 			tail -n 20 "$DOCKERD_LOG" >&2 || true
-			exit "$EX_DOCKERD"
+			dockerd_failed
 		fi
 		if ((SECONDS >= deadline)); then
 			log "dockerd not ready after ${DOCKERD_TIMEOUT_SECONDS}s; last log lines:"
 			tail -n 20 "$DOCKERD_LOG" >&2 || true
-			exit "$EX_DOCKERD"
+			dockerd_failed
 		fi
 		sleep 1
 	done
 	phase dockerd-ready
+}
+
+# A dockerd that fails on a full data-root is out of disk (67), not 65.
+dockerd_failed() {
+	local avail need
+	avail=$(df_bytes avail "$DOCKER_DATA_ROOT" 2>/dev/null || echo 0)
+	need=$(docker_min_free 2>/dev/null || echo "$MIN_FREE_BYTES")
+	if ((avail < need)); then
+		log "only $avail bytes free on $DOCKER_DATA_ROOT (need $need); treating the dockerd failure as out of disk"
+		exit "$EX_NODISK"
+	fi
+	exit "$EX_DOCKERD"
 }
 
 # shellcheck disable=SC2329 # invoked from a trap
@@ -308,8 +386,12 @@ main() {
 	fix_ownership
 	check_disk "$WORK_DIR"
 	if [[ ${LANTERN_DOCKERD:-0} == 1 ]]; then
-		check_disk "$DOCKER_DATA_ROOT"
+		# Checked after dockerd starts: only a running daemon can prune it.
 		start_dockerd
+		local need
+		need=$(docker_min_free)
+		free_docker_space "$need"
+		check_disk "$DOCKER_DATA_ROOT" "$need"
 	fi
 
 	cd "$RUNNER_HOME"

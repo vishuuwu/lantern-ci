@@ -62,6 +62,17 @@ type phases map[string]time.Time
 
 func (p phases) reached(name string) bool { _, ok := p[name]; return ok }
 
+var phaseOrder = []string{PhaseBoot, PhaseDockerdReady, PhaseRunnerStart, PhaseJobStart, PhaseJobDone}
+
+func (p phases) last() string {
+	for i := len(phaseOrder) - 1; i >= 0; i-- {
+		if p.reached(phaseOrder[i]) {
+			return phaseOrder[i]
+		}
+	}
+	return ""
+}
+
 // readPhases parses a phase file. A missing file means no phase reached. The
 // file lives in a directory the container controls, so it is opened without
 // following symlinks and without blocking (a FIFO would otherwise hang us),

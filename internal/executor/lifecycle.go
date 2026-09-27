@@ -222,6 +222,7 @@ func (e *Executor) containerConfig(spec core.RunnerSpec, runtime, cgroupParent s
 	labels[LabelRunner] = spec.ID
 	labels[LabelRepo] = spec.RepoName
 	labels[LabelCreated] = strconv.FormatInt(now.Unix(), 10)
+	labels[LabelInstance] = e.opts.Instance
 	if spec.Lease != nil {
 		labels[LabelLease] = spec.Lease.ID
 	}
@@ -379,6 +380,7 @@ func (e *Executor) cleanup(ctx context.Context, containerID, jobDir string) erro
 		}
 		e.mu.Lock()
 		delete(e.reported, containerID)
+		delete(e.peaks, containerID)
 		e.mu.Unlock()
 	}
 	if err := os.RemoveAll(jobDir); err != nil {
@@ -411,6 +413,9 @@ func (e *Executor) inspectManaged(ctx context.Context, id string) (container.Ins
 	if labels[LabelManaged] != "true" || labels[LabelRunner] != id {
 		return container.InspectResponse{}, false, fmt.Errorf("container %q exists but is not a lantern runner; refusing to touch it", id)
 	}
+	if !e.owns(labels) {
+		return container.InspectResponse{}, false, fmt.Errorf("container %q belongs to lantern instance %q; refusing to touch it", id, labels[LabelInstance])
+	}
 	return c, true, nil
 }
 
@@ -438,7 +443,7 @@ func (e *Executor) listManaged(ctx context.Context, all bool) ([]container.Summa
 	if err != nil {
 		return nil, fmt.Errorf("list runner containers: %w", err)
 	}
-	return cs, nil
+	return slices.DeleteFunc(cs, func(c container.Summary) bool { return !e.owns(c.Labels) }), nil
 }
 
 func handleFromLabels(containerID string, labels map[string]string, fallbackStart time.Time) (core.RunnerHandle, bool) {

@@ -1,6 +1,7 @@
 // Package admission decides whether a runner may start now. A runner is
-// admitted when its memory reservation fits the CI budget, the data volume
-// has room, and the host is not under memory, IO or CPU pressure. Denied
+// admitted when its memory reservation fits the CI budget (both the summed
+// reservations and the slice's actual use), the data volume has room, and
+// the host is not under memory, IO or CPU pressure. Denied
 // repos wait in the caller's queue; Changed tells the caller when to retry.
 package admission
 
@@ -8,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -77,8 +79,10 @@ type Admitter struct {
 	probeMu    sync.Mutex
 	disk       diskReading
 	psi        psiReading
+	memUse     memReading
 	psiFailed  bool
 	diskFailed bool
+	memFailed  bool
 
 	mu           sync.Mutex
 	tickets      map[string]core.Ticket
@@ -105,6 +109,19 @@ type psiReading struct {
 	v   core.PSI
 	err error
 }
+
+type memReading struct {
+	at   time.Time
+	used int64
+	err  error
+}
+
+// SliceMemoryProber is an optional HostProbe capability (internal/hostinfo).
+type SliceMemoryProber interface {
+	SliceMemoryUsage() (int64, error)
+}
+
+var errNoSliceProbe = errors.New("host probe cannot read slice memory")
 
 // New builds an Admitter over probe.
 func New(limits Limits, probe core.HostProbe, opts Options, logger *slog.Logger) (*Admitter, error) {
@@ -155,13 +172,14 @@ func (a *Admitter) TryAcquire(repoName string, p core.Profile, repoCap int) (cor
 	// Probe outside the state lock: reads may touch the filesystem.
 	disk := a.readDisk()
 	psi := a.readPSI()
+	mem := a.readMemUse()
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
 	a.pruneWaitingLocked(now)
 
-	if code, reason := a.checkLocked(repoName, p, repoCap, disk, psi); code != "" {
+	if code, reason := a.checkLocked(repoName, p, repoCap, disk, psi, mem); code != "" {
 		a.m.denials.WithLabelValues(code).Inc()
 		a.lastDenial, a.lastDenialAt = reason, now
 		// A repo at its own cap isn't competing for shared capacity.
@@ -184,6 +202,7 @@ const (
 	reasonRepoCap        = "repo_cap"
 	reasonFairShare      = "fair_share"
 	reasonMemoryBudget   = "memory_budget"
+	reasonMemoryInUse    = "memory_in_use"
 	reasonDiskProbe      = "disk_probe"
 	reasonDiskUsed       = "disk_used"
 	reasonDiskFree       = "disk_free"
@@ -193,7 +212,7 @@ const (
 	reasonCPUPressure    = "cpu_pressure"
 )
 
-func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk diskReading, psi psiReading) (code, reason string) {
+func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk diskReading, psi psiReading, mem memReading) (code, reason string) {
 	l := a.limits
 	if len(a.tickets) >= l.MaxRunners {
 		return reasonMaxRunners, fmt.Sprintf("max runners %d reached", l.MaxRunners)
@@ -211,6 +230,11 @@ func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk di
 	if a.reserved+p.MemoryReserve > l.MemoryBudget {
 		return reasonMemoryBudget, fmt.Sprintf("memory budget: %s reserved + %s > %s",
 			config.FormatBytes(a.reserved), config.FormatBytes(p.MemoryReserve), config.FormatBytes(l.MemoryBudget))
+	}
+	// Jobs burst past their reservations; without a reading, skip like PSI.
+	if mem.err == nil && mem.used+p.MemoryReserve > l.MemoryBudget {
+		return reasonMemoryInUse, fmt.Sprintf("memory in use: %s used + %s > %s",
+			config.FormatBytes(mem.used), config.FormatBytes(p.MemoryReserve), config.FormatBytes(l.MemoryBudget))
 	}
 	if disk.err != nil {
 		// Fail closed: without disk facts a new job could fill the volume.
@@ -349,6 +373,7 @@ func (a *Admitter) Run(ctx context.Context) error {
 		}
 		a.readDisk()
 		a.readPSI()
+		a.readMemUse()
 		a.mu.Lock()
 		a.pruneWaitingLocked(a.now())
 		waiting := len(a.waiting) > 0
@@ -363,11 +388,13 @@ func (a *Admitter) Run(ctx context.Context) error {
 func (a *Admitter) Snapshot() core.BudgetSnapshot {
 	disk := a.readDisk()
 	psi := a.readPSI()
+	mem := a.readMemUse()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return core.BudgetSnapshot{
 		MemoryBudget:   a.limits.MemoryBudget,
 		MemoryReserved: a.reserved,
+		MemoryInUse:    mem.used,
 		Runners:        len(a.tickets),
 		MaxRunners:     a.limits.MaxRunners,
 		DiskUsedPct:    disk.usedPct,
@@ -427,6 +454,32 @@ func (a *Admitter) readPSI() psiReading {
 	return a.psi
 }
 
+func (a *Admitter) readMemUse() memReading {
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	now := a.now()
+	if !a.memUse.at.IsZero() && now.Sub(a.memUse.at) < a.opts.ProbeTTL {
+		return a.memUse
+	}
+	var used int64
+	err := errNoSliceProbe
+	if mp, ok := a.probe.(SliceMemoryProber); ok {
+		used, err = mp.SliceMemoryUsage()
+	}
+	a.memUse = memReading{at: now, used: used, err: err}
+	switch {
+	case err != nil && !a.memFailed:
+		a.log.Warn("CI slice memory use unavailable; admission counts reservations only", "err", err)
+	case err == nil && a.memFailed:
+		a.log.Info("CI slice memory use available again")
+	}
+	a.memFailed = err != nil
+	if err == nil {
+		a.m.inUse.Set(float64(used))
+	}
+	return a.memUse
+}
+
 func newTicketID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:]) // crypto/rand.Read never fails on Linux
@@ -436,6 +489,7 @@ func newTicketID() string {
 type metrics struct {
 	denials  *prometheus.CounterVec
 	reserved prometheus.Gauge
+	inUse    prometheus.Gauge
 	budget   prometheus.Gauge
 	diskUsed prometheus.Gauge
 	psi      *prometheus.GaugeVec
@@ -450,6 +504,10 @@ func newMetrics() metrics {
 		reserved: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: "lantern", Name: "memory_reserved_bytes",
 			Help: "Sum of memory reservations of admitted runners.",
+		}),
+		inUse: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "lantern", Name: "memory_in_use_bytes",
+			Help: "Memory the CI slice actually uses (memory.current minus inactive page cache).",
 		}),
 		budget: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: "lantern", Name: "memory_budget_bytes",
@@ -467,7 +525,7 @@ func newMetrics() metrics {
 }
 
 func (m metrics) register(r prometheus.Registerer) error {
-	for _, c := range []prometheus.Collector{m.denials, m.reserved, m.budget, m.diskUsed, m.psi} {
+	for _, c := range []prometheus.Collector{m.denials, m.reserved, m.inUse, m.budget, m.diskUsed, m.psi} {
 		if err := r.Register(c); err != nil {
 			return err
 		}

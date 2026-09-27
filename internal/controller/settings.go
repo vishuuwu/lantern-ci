@@ -27,5 +27,7 @@ func SettingsFromConfig(r config.Resolved, host core.HostFacts, warnings []strin
 		Host:            host,
 		Runtime:         r.Runner.Runtime,
 		Warnings:        warnings,
+		MemoryBudget:    r.Resources.MemoryBudget,
+		MemoryMax:       r.Resources.MemoryMax,
 	}
 }

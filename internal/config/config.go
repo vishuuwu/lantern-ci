@@ -19,6 +19,9 @@ type Config struct {
 	CredentialsDir string `json:"credentialsDir,omitempty"`
 	// ReposDir: optional directory of Repository YAML applied at boot (GitOps). Default /etc/lantern/repos.d.
 	ReposDir string `json:"reposDir,omitempty"`
+	// Instance names this daemon; it only manages runner containers labelled
+	// dev.lantern.instance=<instance>. Default "default".
+	Instance string `json:"instance,omitempty"`
 
 	Resources Resources          `json:"resources,omitempty"`
 	Disk      Disk               `json:"disk,omitempty"`
@@ -120,10 +123,12 @@ type Cache struct {
 	GCInterval Duration `json:"gcInterval,omitempty"`
 }
 
-// Profile is a named resource class for jobs.
+// Profile is a named resource class for jobs. Memory is burstable:
+// MemoryReserve is what admission counts (raised per repo to its learned
+// peaks); the hard limit is resources.memoryMax unless MemoryLimit is set.
 type Profile struct {
 	MemoryReserve string   `json:"memoryReserve"`       // admission accounting, e.g. "2Gi"
-	MemoryLimit   string   `json:"memoryLimit"`         // hard container limit, e.g. "4Gi"
+	MemoryLimit   string   `json:"memoryLimit"`         // hard container limit; "" = resources.memoryMax
 	CPULimit      float64  `json:"cpuLimit"`            // CPUs ceiling, e.g. 4
 	DiskQuota     string   `json:"diskQuota,omitempty"` // per-job quota, e.g. "25Gi"
 	PidsLimit     int64    `json:"pidsLimit,omitempty"` // default 8192

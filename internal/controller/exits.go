@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/fastcode/lantern/api/v1alpha1"
+	"github.com/fastcode/lantern/internal/config"
 	"github.com/fastcode/lantern/internal/core"
 )
 
@@ -37,6 +39,7 @@ func (c *Controller) handleExit(ex core.ExitInfo) {
 	var rs *repoRuntime
 	var api ScaleSetAPI
 	var opened bool
+	var eff core.Profile // the repo's profile with its reservation as learned now
 	reason := ex.Reason
 	if ex.Infra && reason == "" {
 		reason = fmt.Sprintf("exit code %d", ex.ExitCode)
@@ -63,6 +66,13 @@ func (c *Controller) handleExit(ex core.ExitInfo) {
 				fin := now
 				rs.status.LastJobAt = &fin
 			}
+			// An idle runner's peak says nothing about the repo's jobs.
+			if r.state == stateBusy || r.jobName != "" {
+				rs.addPeakLocked(ex.MemoryPeak)
+			}
+			if p, err := c.profileFor(rs.repo); err == nil {
+				eff = c.effectiveProfileLocked(rs, p)
+			}
 			c.refreshCountsLocked(rs)
 			close(rs.exitSig)
 			rs.exitSig = make(chan struct{})
@@ -83,9 +93,13 @@ func (c *Controller) handleExit(ex core.ExitInfo) {
 		c.deps.Admitter.Release(r.ticket)
 	}
 	if r.lease != nil {
-		// A lease used by a job that died of infra trouble or OOM may hold a
-		// half-written docker data-root; the cache deletes unhealthy leases.
-		c.releaseLease(r.lease, !ex.Infra && !ex.OOMKilled)
+		if prunableOutOfDisk(ex) && c.pruneLease(r.lease) {
+			log.Info("runner ran out of disk before dockerd started; lease kept with its docker data-root emptied", slog.String("lease", r.lease.ID))
+		} else {
+			// A lease used by a job that died of infra trouble or OOM may hold a
+			// half-written docker data-root; the cache deletes unhealthy leases.
+			c.releaseLease(r.lease, !ex.Infra && !ex.OOMKilled)
+		}
 	}
 	if err := c.deps.Executor.Remove(ctx, ex.ID); err != nil {
 		log.Warn("removing runner container", slog.Any("err", err))
@@ -117,8 +131,7 @@ func (c *Controller) handleExit(ex core.ExitInfo) {
 			c.breakerOpened(name, reason)
 		}
 	} else if ex.OOMKilled {
-		c.event(name, core.EventWarning, "JobOOMKilled",
-			"runner %s was OOM-killed while running job %q; consider a larger spec.profile", ex.ID, r.jobName)
+		c.event(name, core.EventWarning, "JobOOMKilled", "%s", oomMessage(name, r, ex, eff))
 	}
 	log.Info("runner exited", slog.Int("code", ex.ExitCode), slog.Bool("infra", ex.Infra), slog.Bool("oom", ex.OOMKilled))
 	if rs != nil {
@@ -270,4 +283,61 @@ func (c *Controller) reap(ctx context.Context, h core.RunnerHandle) {
 		ID: h.ID, RepoName: h.RepoName, ContainerID: h.ContainerID, ExitCode: -1,
 		Reason: "reaped: repository is no longer managed", FinishedAt: c.clk.Now(),
 	})
+}
+
+func oomMessage(repo string, r *runner, ex core.ExitInfo, eff core.Profile) string {
+	job := r.jobName
+	if job == "" {
+		job = "the job on " + ex.ID
+	}
+	limit := r.profile.MemoryLimit
+	if limit == 0 {
+		limit = eff.MemoryLimit
+	}
+	var b strings.Builder
+	if ex.MemoryPeak > 0 {
+		fmt.Fprintf(&b, "%s was killed at %s", job, config.FormatBytes(ex.MemoryPeak))
+	} else {
+		fmt.Fprintf(&b, "%s was killed (peak unknown)", job)
+	}
+	if limit > 0 {
+		fmt.Fprintf(&b, " (limit %s)", config.FormatBytes(limit))
+	}
+	b.WriteString(" by the out-of-memory killer")
+	if eff.MemoryReserve > 0 {
+		fmt.Fprintf(&b, "; Lantern now reserves %s for %s", config.FormatBytes(eff.MemoryReserve), repo)
+	}
+	if limit > 0 && ex.MemoryPeak > 0 && ex.MemoryPeak < limit*9/10 {
+		b.WriteString("; the CI slice as a whole was out of memory")
+	}
+	return b.String()
+}
+
+// Mirrors executor.ReasonOutOfDisk and PhaseBoot (SPEC.md protocol).
+const (
+	exitReasonOutOfDisk = "out-of-disk"
+	phaseBoot           = "boot"
+)
+
+// prunableOutOfDisk: exit 67 before dockerd-ready means the entrypoint never
+// got to prune the data-root, so the lease is emptied and kept, not deleted.
+func prunableOutOfDisk(ex core.ExitInfo) bool {
+	return ex.Infra && ex.Reason == exitReasonOutOfDisk && (ex.LastPhase == "" || ex.LastPhase == phaseBoot)
+}
+
+type leasePruner interface {
+	ReleasePruned(ctx context.Context, l *core.Lease) error
+}
+
+func (c *Controller) pruneLease(l *core.Lease) bool {
+	p, ok := c.deps.Cache.(leasePruner)
+	if !ok || l == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := p.ReleasePruned(ctx, l); err != nil {
+		c.log.Warn("pruning cache lease", slog.String("lease", l.ID), slog.String("repo", l.RepoName), slog.Any("err", err))
+	}
+	return true
 }

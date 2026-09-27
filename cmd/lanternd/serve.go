@@ -113,14 +113,14 @@ func serve(ctx context.Context, configPath string) error {
 		IdleTimeout:    cfg.Runner.IdleTimeout,
 		MaxJobDuration: cfg.Runner.MaxJobDuration,
 		ExtraEnv:       cfg.Runner.ExtraEnv,
+		MemoryPeak:     res.probe.ContainerMemoryPeak,
+		Instance:       cfg.Instance,
 	}, quota, nil, logger.With("component", "executor"))
 	if err != nil {
 		return err
 	}
 	defer exec.Close()
 	if err := exec.Preflight(ctx); err != nil {
-		// Not fatal: repos stay Pending/Degraded and status explains why, so
-		// the operator can fix docker without the daemon crash-looping.
 		logger.Error("executor preflight failed; runners cannot start until this is fixed", "err", err)
 	}
 

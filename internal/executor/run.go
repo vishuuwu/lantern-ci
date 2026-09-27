@@ -81,12 +81,15 @@ func (e *Executor) watch(ctx context.Context, connected func()) error {
 			}
 			return err
 		case m := <-msgs:
+			if !e.owns(m.Actor.Attributes) {
+				continue
+			}
 			switch m.Action {
 			case events.ActionDie:
 				e.emitExit(ctx, m.Actor.ID, m.Actor.Attributes)
 			case events.ActionOOM:
-				// The die that follows carries OOMKilled; just note it.
-				e.logger.Warn("runner hit its memory limit", "runner", m.Actor.Attributes[LabelRunner], "container", shortID(m.Actor.ID))
+				peak := e.samplePeak(m.Actor.ID)
+				e.logger.Warn("runner hit its memory limit", "runner", m.Actor.Attributes[LabelRunner], "container", shortID(m.Actor.ID), "memoryPeak", peak)
 			}
 		}
 	}
@@ -107,6 +110,11 @@ func (e *Executor) reconcile(ctx context.Context) error {
 	for id := range e.reported {
 		if _, ok := present[id]; !ok {
 			delete(e.reported, id)
+		}
+	}
+	for id := range e.peaks {
+		if _, ok := present[id]; !ok {
+			delete(e.peaks, id)
 		}
 	}
 	e.mu.Unlock()
@@ -148,10 +156,11 @@ func (e *Executor) emitExit(ctx context.Context, containerID string, attrs map[s
 	}
 	e.mu.Lock()
 	e.reported[containerID] = struct{}{}
+	delete(e.peaks, containerID)
 	e.mu.Unlock()
 
 	e.logger.Info("runner exited", "runner", info.ID, "repo", info.RepoName, "exitCode", info.ExitCode,
-		"oomKilled", info.OOMKilled, "reason", info.Reason, "infra", info.Infra)
+		"oomKilled", info.OOMKilled, "reason", info.Reason, "infra", info.Infra, "memoryPeak", info.MemoryPeak, "lastPhase", info.LastPhase)
 	select {
 	case e.exits <- info:
 	case <-ctx.Done():
@@ -186,6 +195,9 @@ func (e *Executor) exitInfo(ctx context.Context, containerID string, attrs map[s
 		info.ExitCode, _ = strconv.Atoi(attrs["exitCode"])
 	}
 
+	if !e.owns(labels) {
+		return core.ExitInfo{}, false
+	}
 	info.ID = labels[LabelRunner]
 	info.RepoName = labels[LabelRepo]
 	if validateRunnerID(info.ID) != nil {
@@ -199,6 +211,9 @@ func (e *Executor) exitInfo(ctx context.Context, containerID string, attrs map[s
 		e.logger.Warn("read runner phase file", "runner", info.ID, "err", err)
 		ph = phases{}
 	}
+	info.LastPhase = ph.last()
+	// The cgroup is usually gone by now; earlier samples remain.
+	info.MemoryPeak = e.samplePeak(containerID)
 	info.Reason, info.Infra = classify(exitFacts{
 		ExitCode:     info.ExitCode,
 		OOMKilled:    info.OOMKilled,
@@ -242,6 +257,7 @@ func (e *Executor) sweep(ctx context.Context) error {
 		if !ok {
 			continue
 		}
+		e.samplePeak(c.ID)
 		timeout, _ := strconv.ParseInt(c.Labels[LabelTimeout], 10, 64)
 		ph, err := readPhases(filepath.Join(e.jobDir(h.ID), metaDir, phaseFile))
 		if err != nil {
@@ -263,6 +279,24 @@ func (e *Executor) sweep(ctx context.Context) error {
 	}
 	wg.Wait()
 	return nil
+}
+
+// samplePeak records containerID's memory.peak and returns the highest seen.
+func (e *Executor) samplePeak(containerID string) int64 {
+	var v int64
+	var err error
+	if e.opts.MemoryPeak != nil {
+		v, err = e.opts.MemoryPeak(containerID)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, done := e.reported[containerID]; done {
+		return 0
+	}
+	if err == nil && v > e.peaks[containerID] {
+		e.peaks[containerID] = v
+	}
+	return e.peaks[containerID]
 }
 
 // overdue returns the reason a runner should be stopped now, or "".

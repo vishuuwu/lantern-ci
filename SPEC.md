@@ -37,7 +37,8 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
      work/    -> /home/runner/_work
      docker/  -> /var/lib/docker (only when no cache lease)
      meta/    -> /lantern        (phase file, written by the entrypoint)
-  cache/<repoName>/<leaseID>/    one per lease, quota = cache max bytes / leases
+  cache/<repoName>/<leaseID>/    one per lease, quota = the repo's cache max bytes
+                                 (the repo total is kept by evicting LRU free leases)
      docker/     -> /var/lib/docker
      toolcache/  -> /opt/hostedtoolcache
      home/       -> /home/runner/.cache
@@ -52,8 +53,10 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
   - `LANTERN_DOCKERD=1|0` (start an inner dockerd)
   - `LANTERN_REGISTRY_MIRROR` (optional)
   - `LANTERN_DOCKERD_ARGS` (optional)
+  - `LANTERN_CACHE_MIN_FREE` (optional, bytes): free space the Docker data-root needs; default min(25% of its filesystem, 4 GiB)
   - plus repo `spec.env` and `runner.extraEnv`
-- **Phase file:** the entrypoint appends `/lantern/phase` lines, each formatted as `<unix-ts> <phase> [detail]`. Phases are `boot`, `dockerd-ready`, `runner-start`, `job-start`, `job-done`, `exit <code>`.
+- **Phase file:** the entrypoint appends `/lantern/phase` lines, each formatted as `<unix-ts> <phase> [detail]`. Phases are `boot`, `dockerd-ready`, `runner-start`, `job-start`, `job-done`, `exit <code>`, plus the informational `cache-pruned <bytes freed>`.
+- **Disk self-heal:** after `dockerd-ready`, if the data-root has less than `LANTERN_CACHE_MIN_FREE` free, the entrypoint prunes the *inner* daemon only (build cache down to half the data-root, then images unused for 72h, then `docker system prune -af`) and exits 67 only if that was not enough. A dockerd that fails to start on a data-root short of space exits 67, not 65. The controller keeps a lease whose runner exited 67 before `dockerd-ready` but empties its `docker/` (nothing could prune it); a 67 after `dockerd-ready` deletes the lease.
 - **Exit codes:**
 
   | Code | Meaning | Infra? |
@@ -65,9 +68,10 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
   | 67 | out of disk | yes |
   | any other non-zero code, or OOMKilled | failure; the executor decides | yes, if `job-start` was never reached |
 
-- **Container labels:** `dev.lantern.managed=true`, `dev.lantern.runner=<id>`, `dev.lantern.repo=<repoName>`, `dev.lantern.lease=<leaseID>`, `dev.lantern.created=<unix>`.
+- **Container labels:** `dev.lantern.managed=true`, `dev.lantern.runner=<id>`, `dev.lantern.repo=<repoName>`, `dev.lantern.lease=<leaseID>`, `dev.lantern.created=<unix>`, `dev.lantern.instance=<config instance>`. A daemon lists, watches, stops and adopts only containers of its own instance; a container without the instance label belongs to `default`.
 - **Limits:**
   - `--cgroup-parent=<slice>`, `--memory=MemoryLimit`, `--memory-swap=MemoryLimit`, `--memory-reservation=MemoryReserve`
+  - MemoryLimit defaults to `resources.memoryMax` (burstable); MemoryReserve is the profile's, raised to the repository's learned reservation
   - `--cpus=CPULimit`, `--cpuset-cpus=<resources.cpus>`, `--pids-limit`
   - `--oom-score-adj`, ulimit nofile 1048576
   - `/tmp` as tmpfs when TmpfsSize > 0

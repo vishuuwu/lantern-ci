@@ -125,7 +125,7 @@ Start from `lanternctl status`: it shows reserved memory against the budget, run
 |---|---|---|
 | Jobs wait with "memory budget" while the host has free RAM | `resources.memoryBudget` (and `memoryMax`) | The budget is the sum of **reservations**, not usage. Raise it gradually and watch PSI. |
 | Jobs wait with "memory pressure N" | `resources.maxMemoryPressure`, or lower the budget | Pressure means the host really is short of memory; don't just raise the threshold. |
-| Jobs OOM-killed | the repository's `spec.profile` (e.g. `heavy`) or `profiles.*.memoryLimit` | `lanternctl describe` shows the OOM events. |
+| Jobs OOM-killed | `resources.memoryMax`, or a `profiles.*.memoryLimit` that fences jobs below it | `lanternctl describe` shows the OOM events with the job's peak; `status.memoryReserve` is the learned reservation. |
 | Jobs slow while the host is busy | expected: `resources.cpuWeight` (25) makes CI yield | Raise the weight only if CI may compete with production. |
 | Jobs slow on an idle host | `profiles.*.cpuLimit`, `resources.cpus` / `reservedCPUs` | `cpuLimit` is a ceiling per job, not a pin. |
 | Disk "used >= stopAtPercent" | `disk.stopAtPercent`, `cache.maxBytesPerRepo`, `cache.maxTotalBytes`, or a bigger volume | Caches are evicted from `evictAtPercent` upward. |

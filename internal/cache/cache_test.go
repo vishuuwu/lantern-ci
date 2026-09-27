@@ -238,14 +238,15 @@ func TestAcquirePrefersWarmestFreeLease(t *testing.T) {
 
 func TestAcquireAtCapsRunsCold(t *testing.T) {
 	tests := []struct {
-		name  string
-		opts  func(*Options)
-		limit *RepoLimits
-		fill  int // bytes written to the first lease before releasing it
-		want  bool
+		name         string
+		opts         func(*Options)
+		limit        *RepoLimits
+		fill         int // bytes written to the first lease before releasing it
+		capAfterFill int64
+		want         bool
 	}{
 		{name: "lease count", opts: func(o *Options) { o.MaxLeasesPerRepo = 1 }},
-		{name: "repo bytes", opts: func(o *Options) { o.MaxLeasesPerRepo = 4; o.MaxBytesPerRepo = 4096 }, fill: 8192},
+		{name: "repo bytes", opts: func(o *Options) { o.MaxLeasesPerRepo = 4 }, fill: 8192, capAfterFill: 4096},
 		{name: "total bytes", opts: func(o *Options) { o.MaxLeasesPerRepo = 4; o.MaxTotalBytes = 4096 }, fill: 8192},
 		{name: "repo override", opts: func(o *Options) { o.MaxLeasesPerRepo = 4 }, limit: &RepoLimits{MaxLeases: 1}},
 		{name: "room left", opts: func(o *Options) { o.MaxLeasesPerRepo = 4 }, want: true},
@@ -263,6 +264,9 @@ func TestAcquireAtCapsRunsCold(t *testing.T) {
 				writeBytes(t, first, tt.fill)
 				release(t, s, first, true)
 				_ = acquire(t, s, "repo") // take it again so none is free
+			}
+			if tt.capAfterFill > 0 {
+				s.SetRepoLimits("repo", RepoLimits{MaxBytes: tt.capAfterFill})
 			}
 			l, err := s.Acquire(context.Background(), "repo")
 			require.NoError(t, err)
@@ -347,8 +351,8 @@ func TestGC(t *testing.T) {
 			wantFreed: 30,
 		},
 		{
-			name:      "repo byte cap",
-			opts:      func(o *Options) { o.MaxBytesPerRepo = 50 },
+			name:      "repo byte cap lowered",
+			limits:    map[string]RepoLimits{"a": {MaxBytes: 50}},
 			leases:    []gcLease{{"a", 30, 3 * time.Minute, false}, {"a", 30, 2 * time.Minute, false}, {"b", 30, time.Minute, false}},
 			wantKept:  []int{1, 2},
 			wantFreed: 30,
@@ -529,7 +533,7 @@ func TestQuota(t *testing.T) {
 	s := newStore(t, opts, q, nil)
 
 	l := acquire(t, s, "repo")
-	require.Equal(t, int64(10<<30), q.set[l.Path])
+	require.Equal(t, int64(40<<30), q.set[l.Path])
 
 	q.usage[l.Path] = 12345
 	release(t, s, l, true)
@@ -537,7 +541,7 @@ func TestQuota(t *testing.T) {
 
 	s.SetRepoLimits("small", RepoLimits{MaxLeases: 2, MaxBytes: 1 << 30})
 	small := acquire(t, s, "small")
-	require.Equal(t, int64(512<<20), q.set[small.Path])
+	require.Equal(t, int64(1<<30), q.set[small.Path])
 
 	got := acquire(t, s, "repo")
 	release(t, s, got, false)
@@ -690,4 +694,100 @@ func TestSetRepoCacheLimitsCapsThePool(t *testing.T) {
 	l2, err = s.Acquire(context.Background(), "app")
 	require.NoError(t, err)
 	require.NotNil(t, l2)
+}
+
+func TestReleaseEnforcesRepoCap(t *testing.T) {
+	clock := newFakeClock()
+	opts := defaultOpts(t.TempDir())
+	opts.MaxLeasesPerRepo = 4
+	opts.MaxBytesPerRepo = 256 << 10
+	s := newStore(t, opts, nil, clock)
+
+	a := acquire(t, s, "repo")
+	b := acquire(t, s, "repo")
+	c := acquire(t, s, "repo")
+	for _, l := range []*core.Lease{a, b, c} {
+		writeBytes(t, l, 100<<10)
+	}
+	release(t, s, a, true)
+	clock.Advance(time.Minute)
+	release(t, s, b, true)
+	require.DirExists(t, a.Path, "200KiB is under the 256KiB cap")
+	clock.Advance(time.Minute)
+
+	release(t, s, c, true)
+	require.NoDirExists(t, a.Path, "least recently used lease evicted")
+	require.DirExists(t, b.Path)
+	require.DirExists(t, c.Path)
+	require.LessOrEqual(t, s.Usage()["repo"], int64(256<<10))
+
+	b2 := acquire(t, s, "repo")
+	require.Equal(t, c.ID, b2.ID, "warmest first")
+	d := acquire(t, s, "repo")
+	writeBytes(t, d, 200<<10)
+	release(t, s, d, true)
+	require.DirExists(t, c.Path, "in use")
+	require.NoDirExists(t, b.Path, "the only free lease older than d")
+}
+
+func TestReleasePrunedKeepsLease(t *testing.T) {
+	clock := newFakeClock()
+	s := newStore(t, defaultOpts(t.TempDir()), nil, clock)
+	ctx := context.Background()
+
+	l := acquire(t, s, "repo")
+	writeBytes(t, l, 128<<10)
+	require.NoError(t, os.WriteFile(filepath.Join(l.Path, ToolCacheDir, "go.tgz"), []byte("go"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(l.Path, HomeDir, "pip"), []byte("pip"), 0o644))
+	clock.Advance(time.Minute)
+
+	require.NoError(t, s.ReleasePruned(ctx, l))
+	settle(s)
+	settle(s) // the measure is queued by the deleter
+
+	require.DirExists(t, filepath.Join(l.Path, DockerDir))
+	require.NoFileExists(t, filepath.Join(l.Path, DockerDir, "blob"))
+	require.FileExists(t, filepath.Join(l.Path, ToolCacheDir, "go.tgz"))
+	require.FileExists(t, filepath.Join(l.Path, HomeDir, "pip"))
+	m := metaOf(t, l)
+	require.False(t, m.InUse)
+	require.Equal(t, clock.Now(), m.LastUsed)
+	require.Less(t, m.Bytes, int64(128<<10), "measured without the old data-root")
+	trash, err := os.ReadDir(filepath.Join(s.opts.Dir, trashDir))
+	require.NoError(t, err)
+	require.Empty(t, trash)
+
+	again := acquire(t, s, "repo")
+	require.Equal(t, l.ID, again.ID, "the lease stays warm")
+
+	require.ErrorIs(t, s.ReleasePruned(ctx, &core.Lease{ID: "nope", RepoName: "repo"}), ErrUnknownLease)
+
+	require.NoError(t, s.Purge(ctx, "repo"))
+	require.NoError(t, s.ReleasePruned(ctx, again))
+	settle(s)
+	require.NoDirExists(t, l.Path)
+}
+
+func TestReusedLeaseGetsCurrentQuota(t *testing.T) {
+	dir := t.TempDir()
+	q := newFakeQuota()
+	opts := Options{Dir: dir, Enabled: true, MaxLeasesPerRepo: 4, MaxBytesPerRepo: 10 << 30}
+	old, err := New(opts, q, nil, nil, nil)
+	require.NoError(t, err)
+	l, err := old.Acquire(context.Background(), "app")
+	require.NoError(t, err)
+	require.NoError(t, old.Release(context.Background(), l, true))
+	settle(old)
+	require.NoError(t, old.Close())
+
+	// A newer config raises the per-lease quota; the existing lease picks it
+	// up when it is next used instead of keeping its old limit.
+	opts.MaxBytesPerRepo = 40 << 30
+	s := newStore(t, opts, q, nil)
+	again, err := s.Acquire(context.Background(), "app")
+	require.NoError(t, err)
+	require.Equal(t, l.ID, again.ID)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	require.Equal(t, int64(40<<30), q.set[again.Path])
 }

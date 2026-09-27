@@ -70,8 +70,8 @@ lantern logs -n 200                # daemon journal
 | 64 | bad config or environment passed to the runner | check `spec.env` / `runner.extraEnv` for invalid names; image or daemon version mismatch |
 | 65 | inner dockerd didn't start within 60s | sysbox not running (`systemctl status sysbox`), kernel too old, or a disk quota already full; check the runner logs in `lantern logs` |
 | 66 | runner failed to register or connect | GitHub unreachable (DNS, egress firewall too strict), JIT config expired because admission waited too long, runner version deprecated (rebuild the image: `lantern install --rebuild-image`) |
-| 67 | out of disk | per-job quota (`profiles.*.diskQuota`) too small for the job, or the volume full |
-| OOMKilled | job exceeded `memoryLimit` | use a bigger profile (`spec.profile: heavy`) |
+| 67 | out of disk | per-job quota (`profiles.*.diskQuota`) too small, the volume full, or a cache lease still full after the entrypoint pruned it (`cache-pruned` in the phase file); raise `spec.cache.maxBytes` |
+| OOMKilled | job exceeded its limit (`resources.memoryMax` unless `memoryLimit` is set) or the CI slice was full | the `JobOOMKilled` event gives the peak; Lantern raises the repo's reservation (`status.memoryReserve`) automatically. Remove old `memoryLimit: 2Gi/4Gi` lines from lantern.yaml |
 | image not found | runner image missing | `lantern install --rebuild-image`, or fix `runner.image` |
 
 These failures open the repository's breaker after `breaker.threshold` (3) consecutive failures. It retries on the backoff schedule and closes on the next success.

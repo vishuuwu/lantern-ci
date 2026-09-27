@@ -147,9 +147,9 @@ func TestResolveDefaults(t *testing.T) {
 	require.Equal(t, 30*time.Minute, r.Alerts.MinInterval)
 	require.Equal(t, ResolvedRepoDefaults{Labels: []string{"self-hosted", "lantern"}, MaxConcurrentJobs: 8, Profile: "default", PreflightInterval: 6 * time.Hour}, r.Defaults)
 
-	require.Equal(t, core.Profile{Name: "light", MemoryReserve: 1 << 30, MemoryLimit: 2 << 30, CPULimit: 2, DiskQuota: 15 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["light"])
-	require.Equal(t, core.Profile{Name: "default", MemoryReserve: 2 << 30, MemoryLimit: 4 << 30, CPULimit: 4, DiskQuota: 25 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["default"])
-	require.Equal(t, core.Profile{Name: "heavy", MemoryReserve: 4 << 30, MemoryLimit: 8 << 30, CPULimit: 6, DiskQuota: 40 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["heavy"])
+	require.Equal(t, core.Profile{Name: "light", MemoryReserve: 1 << 30, MemoryLimit: res.MemoryMax, CPULimit: 2, DiskQuota: 15 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["light"])
+	require.Equal(t, core.Profile{Name: "default", MemoryReserve: 2 << 30, MemoryLimit: res.MemoryMax, CPULimit: 4, DiskQuota: 25 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["default"])
+	require.Equal(t, core.Profile{Name: "heavy", MemoryReserve: 4 << 30, MemoryLimit: res.MemoryMax, CPULimit: 6, DiskQuota: 40 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["heavy"])
 }
 
 func TestResolveExplicit(t *testing.T) {
@@ -208,7 +208,7 @@ func TestResolveProfiles(t *testing.T) {
 	r, warnings, err := Resolve(cfg, hostFacts())
 	require.NoError(t, err)
 
-	require.Equal(t, core.Profile{Name: "default", MemoryReserve: 3 << 30, MemoryLimit: 4 << 30, CPULimit: 4, DiskQuota: 25 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["default"])
+	require.Equal(t, core.Profile{Name: "default", MemoryReserve: 3 << 30, MemoryLimit: 12 << 30, CPULimit: 4, DiskQuota: 25 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["default"])
 	require.Equal(t, core.Profile{Name: "gpu", MemoryReserve: 3 << 30, MemoryLimit: 6 << 30, CPULimit: 4, DiskQuota: 25 << 30, PidsLimit: 100, TmpfsSize: 1 << 30, Timeout: time.Hour}, r.Profiles["gpu"])
 	require.Contains(t, r.Profiles, "light")
 	require.Contains(t, r.Profiles, "heavy")
@@ -395,7 +395,7 @@ func TestResolveHostDegradation(t *testing.T) {
 		},
 		{
 			name:     "tmpfs larger than limit",
-			cfg:      Config{Profiles: map[string]Profile{"light": {TmpfsSize: "3Gi"}}},
+			cfg:      Config{Profiles: map[string]Profile{"light": {MemoryLimit: "2Gi", TmpfsSize: "3Gi"}}},
 			wantWarn: "a full /tmp will OOM the job",
 		},
 		{
@@ -477,4 +477,75 @@ func TestResolveConsole(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveBurstableMemory(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		profiles  map[string]Profile
+		wantLimit map[string]int64
+		wantWarn  string
+		noWarn    bool
+		wantErr   string
+	}{
+		{
+			name:      "built-ins burst to memoryMax",
+			wantLimit: map[string]int64{"light": 7 << 30, "default": 7 << 30, "heavy": 7 << 30},
+			noWarn:    true,
+		},
+		{
+			name:      "explicit limit honoured",
+			profiles:  map[string]Profile{"light": {MemoryLimit: "1536Mi"}, "fenced": {MemoryReserve: "1Gi", MemoryLimit: "3Gi"}},
+			wantLimit: map[string]int64{"light": 1536 << 20, "fenced": 3 << 30, "default": 7 << 30},
+			noWarn:    true,
+		},
+		{
+			name:      "custom profile inherits burst from default",
+			profiles:  map[string]Profile{"big": {MemoryReserve: "3Gi"}},
+			wantLimit: map[string]int64{"big": 7 << 30},
+		},
+		{
+			name:      "old example value kept in an installed config",
+			profiles:  map[string]Profile{"default": {MemoryReserve: "2Gi", MemoryLimit: "4Gi"}},
+			wantLimit: map[string]int64{"default": 4 << 30},
+			wantWarn:  "profile default: memoryLimit 4Gi (the old example value)",
+		},
+		{
+			name:     "explicit limit below reserve still fails",
+			profiles: map[string]Profile{"x": {MemoryReserve: "3Gi", MemoryLimit: "2Gi"}},
+			wantErr:  "memoryReserve 3Gi exceeds memoryLimit 2Gi",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{Resources: Resources{MemoryBudget: "6Gi", MemoryMax: "7Gi"}, Profiles: tc.profiles}
+			r, warnings, err := Resolve(cfg, hostFacts())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			for name, want := range tc.wantLimit {
+				require.Equal(t, want, r.Profiles[name].MemoryLimit, name)
+			}
+			if tc.wantWarn != "" {
+				require.Contains(t, strings.Join(warnings, "\n"), tc.wantWarn)
+			}
+			if tc.noWarn {
+				require.NotContains(t, strings.Join(warnings, "\n"), "memoryLimit")
+			}
+		})
+	}
+}
+
+func TestResolveInstance(t *testing.T) {
+	r, _, err := Resolve(Config{}, hostFacts())
+	require.NoError(t, err)
+	require.Equal(t, "default", r.Instance)
+
+	r, _, err = Resolve(Config{Instance: "ci-2"}, hostFacts())
+	require.NoError(t, err)
+	require.Equal(t, "ci-2", r.Instance)
+
+	_, err = Parse([]byte("instance: Prod_1\n"))
+	require.ErrorContains(t, err, `instance: "Prod_1" must be a lowercase DNS label`)
 }

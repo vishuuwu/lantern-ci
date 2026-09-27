@@ -12,10 +12,13 @@ import (
 
 	"github.com/docker/docker/client"
 
+	"github.com/fastcode/lantern/internal/admission"
 	"github.com/fastcode/lantern/internal/config"
 	"github.com/fastcode/lantern/internal/core"
 	"github.com/fastcode/lantern/internal/hostinfo"
 )
+
+var _ admission.SliceMemoryProber = (*hostinfo.Probe)(nil)
 
 const (
 	defaultDataDir = "/var/lib/lantern"
@@ -126,6 +129,7 @@ type resolvedSummary struct {
 	Warnings     []string `json:"warnings"`
 	ConsoleAddr  string   `json:"consoleAddr"`    // "" = disabled
 	ConsoleKey   string   `json:"consoleKeyFile"` // path, never the key
+	Instance     string   `json:"instance"`
 }
 
 func summarize(r resolved) resolvedSummary {
@@ -140,6 +144,7 @@ func summarize(r resolved) resolvedSummary {
 		Image: c.Runner.Image, Runtime: c.Runner.Runtime, Network: c.Runner.Network,
 		Quota: c.Disk.Quota, Warnings: r.warnings,
 		ConsoleAddr: c.Console.Addr, ConsoleKey: c.Console.KeyFile,
+		Instance: c.Instance,
 	}
 	for name := range c.Profiles {
 		s.Profiles = append(s.Profiles, name)

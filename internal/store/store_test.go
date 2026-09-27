@@ -87,18 +87,45 @@ func TestUpgradeFromV1(t *testing.T) {
 	defer s.Close()
 	v, err := s.SchemaVersion(ctx)
 	require.NoError(t, err)
-	require.Equal(t, 2, v)
+	migrations, err := loadMigrations()
+	require.NoError(t, err)
+	require.Equal(t, len(migrations), v)
 
 	runners, err := s.ListRunners(ctx, false)
 	require.NoError(t, err)
 	require.Len(t, runners, 1)
 	require.Equal(t, "old", runners[0].ID)
 	require.Empty(t, runners[0].JobResult)
+	require.Zero(t, runners[0].MemoryPeak, "rows from before 0003 read as unknown peak")
 
 	require.NoError(t, s.SetRunnerJobResult(ctx, "old", "failed"))
 	runners, err = s.ListRunners(ctx, false)
 	require.NoError(t, err)
 	require.Equal(t, "failed", runners[0].JobResult)
+}
+
+func TestMemoryPeakPersisted(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, Options{})
+	_, err := s.UpsertRepository(ctx, repo("app"))
+	require.NoError(t, err)
+	for _, id := range []string{"oom", "ok"} {
+		require.NoError(t, s.PutRunner(ctx, core.RunnerRecord{ID: id, RepoName: "app", State: "busy"}))
+	}
+	require.NoError(t, s.FinishRunner(ctx, "oom", core.ExitInfo{ExitCode: 137, OOMKilled: true, MemoryPeak: 4 << 30}))
+	require.NoError(t, s.FinishRunner(ctx, "ok", core.ExitInfo{ExitCode: 0, MemoryPeak: 1 << 30}))
+	require.NoError(t, s.PutRunner(ctx, core.RunnerRecord{ID: "oom", RepoName: "app", State: StateFailed}))
+
+	all, err := s.ListRunners(ctx, false)
+	require.NoError(t, err)
+	byID := map[string]core.RunnerRecord{}
+	for _, r := range all {
+		byID[r.ID] = r
+	}
+	require.Equal(t, int64(4<<30), byID["oom"].MemoryPeak)
+	require.True(t, byID["oom"].OOMKilled)
+	require.Equal(t, int64(1<<30), byID["ok"].MemoryPeak)
+	require.False(t, byID["ok"].OOMKilled)
 }
 
 func TestRefusesNewerSchema(t *testing.T) {

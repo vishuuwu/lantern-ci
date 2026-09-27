@@ -284,6 +284,7 @@ func (s *Store) Acquire(ctx context.Context, repoName string) (*core.Lease, erro
 			e.meta = prev
 			return nil, fmt.Errorf("cache: acquire %s/%s: %w", repoName, e.meta.ID, err)
 		}
+		s.refreshQuota(repoName, e)
 		s.metrics.hits.WithLabelValues(repoName).Inc()
 		return e.lease(false), nil
 	}
@@ -339,6 +340,20 @@ func (s *Store) hasRoom(repo string) bool {
 		return false
 	}
 	return true
+}
+
+// refreshQuota re-applies the current per-lease quota to a reused lease, so
+// leases created under an older, smaller quota grow with the config. Failure
+// only leaves the old limit in place. Caller holds mu.
+func (s *Store) refreshQuota(repo string, e *entry) {
+	if !e.quota || !s.quotaSupported() {
+		return
+	}
+	if limit := s.leaseQuota(repo); limit > 0 {
+		if err := s.quota.Set(e.path, limit); err != nil {
+			s.log.Warn("cannot update lease quota; keeping the old limit", "repo", repo, "lease", e.meta.ID, "err", err)
+		}
+	}
 }
 
 // create makes a new in-use lease. A failure to apply its quota is not an
@@ -407,6 +422,55 @@ func (s *Store) Release(ctx context.Context, l *core.Lease, healthy bool) error 
 		return fmt.Errorf("cache: release %s/%s: %w", l.RepoName, l.ID, err)
 	}
 	s.scheduleMeasure(e)
+	return nil
+}
+
+// ReleasePruned returns l to its pool with its docker/ emptied and its tool
+// caches kept (for runners that ran out of disk before dockerd could prune).
+func (s *Store) ReleasePruned(ctx context.Context, l *core.Lease) error {
+	if l == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.repos[l.RepoName][l.ID]
+	if e == nil || !e.meta.InUse {
+		return fmt.Errorf("cache: release %s/%s: %w", l.RepoName, l.ID, ErrUnknownLease)
+	}
+	if e.purge {
+		s.scheduleRemoval(s.discard(e), e.path)
+		return nil
+	}
+	docker := filepath.Join(e.path, DockerDir)
+	trash := filepath.Join(s.opts.Dir, trashDir, fmt.Sprintf("%s-%s-%s-%d", e.meta.Repo, e.meta.ID, DockerDir, s.clock.Now().UnixNano()))
+	if err := os.Rename(docker, trash); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		s.log.Warn("cannot prune lease; deleting it", "repo", l.RepoName, "lease", l.ID, "err", err)
+		s.scheduleRemoval(s.discard(e), e.path)
+		return nil
+	}
+	if err := os.Mkdir(docker, 0o755); err != nil {
+		s.log.Warn("cannot recreate pruned lease's docker dir; deleting the lease", "repo", l.RepoName, "lease", l.ID, "err", err)
+		s.scheduleRemoval(s.discard(e), e.path)
+		return nil
+	}
+	prev := e.meta
+	e.meta.InUse = false
+	e.meta.LastUsed = s.clock.Now()
+	if err := writeMeta(e.path, e.meta); err != nil {
+		e.meta = prev
+		return fmt.Errorf("cache: release %s/%s: %w", l.RepoName, l.ID, err)
+	}
+	s.log.Info("pruned the docker data-root of a lease that ran out of disk", "repo", l.RepoName, "lease", l.ID)
+	s.deleter.submit(func(context.Context) {
+		if err := removeTree(trash); err != nil {
+			s.log.Warn("cannot delete pruned docker data-root", "path", trash, "err", err)
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.repos[e.meta.Repo][e.meta.ID] == e {
+			s.scheduleMeasure(e)
+		}
+	})
 	return nil
 }
 
@@ -547,10 +611,27 @@ func (s *Store) repoLimits(repo string) (maxLeases int, maxBytes int64) {
 	return cmp.Or(l.MaxLeases, s.opts.MaxLeasesPerRepo), cmp.Or(l.MaxBytes, s.opts.MaxBytesPerRepo)
 }
 
-// leaseQuota is the per-lease share of the repo's byte cap.
+// leaseQuota lets one lease grow to the repo's whole byte cap; the repo
+// total is kept by LRU eviction (enforceRepoCapLocked, GC).
 func (s *Store) leaseQuota(repo string) int64 {
-	maxLeases, maxBytes := s.repoLimits(repo)
-	return maxBytes / int64(maxLeases)
+	_, maxBytes := s.repoLimits(repo)
+	return maxBytes
+}
+
+// enforceRepoCapLocked evicts repo's LRU free leases while it is over its
+// byte cap. Caller holds mu.
+func (s *Store) enforceRepoCapLocked(repo string) {
+	_, maxBytes := s.repoLimits(repo)
+	if maxBytes <= 0 {
+		return
+	}
+	for _, e := range s.freeLRU(repo) {
+		if s.repoBytes(repo) <= maxBytes {
+			return
+		}
+		s.log.Info("evicting cache lease", "repo", repo, "lease", e.meta.ID, "bytes", e.meta.Bytes, "reason", "repo cap")
+		s.scheduleRemoval(s.discard(e), e.path)
+	}
 }
 
 func (s *Store) repoBytes(repo string) int64 {
@@ -658,6 +739,7 @@ func (s *Store) measure(ctx context.Context, e *entry) {
 	if err := writeMeta(e.path, e.meta); err != nil {
 		s.log.Warn("cannot record lease size", "repo", e.meta.Repo, "lease", e.meta.ID, "err", err)
 	}
+	s.enforceRepoCapLocked(repo)
 }
 
 func (s *Store) quotaSupported() bool { return s.quota != nil && s.quota.Supported() }

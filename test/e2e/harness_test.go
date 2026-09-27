@@ -200,6 +200,7 @@ func (e *env) start() *instance {
 		OOMScoreAdj: 500,
 		StopGrace:   e.cfg.StopGrace,
 		IdleTimeout: 5 * time.Minute,
+		Instance:    "e2e-" + e.suffix,
 	}, quota, nil, log.With("component", "executor"))
 	require.NoError(t, err)
 	require.NoError(t, ex.Preflight(ctx))

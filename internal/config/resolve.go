@@ -28,6 +28,7 @@ const (
 	DefaultDockerHost        = "unix:///var/run/docker.sock"
 	DefaultNetwork           = "lantern"
 	DefaultProfile           = "default"
+	DefaultInstance          = "default"
 	defaultCPUWeight         = 25
 	defaultIOWeight          = 25
 	defaultMaxMemoryPressure = 20
@@ -77,10 +78,13 @@ var (
 	// builtinProfiles apply when the config does not define a profile of the
 	// same name; a configured profile overrides only the fields it sets.
 	builtinProfiles = map[string]core.Profile{
-		"light":   {Name: "light", MemoryReserve: 1 * gi, MemoryLimit: 2 * gi, CPULimit: 2, DiskQuota: 15 * gi},
-		"default": {Name: "default", MemoryReserve: 2 * gi, MemoryLimit: 4 * gi, CPULimit: 4, DiskQuota: 25 * gi},
-		"heavy":   {Name: "heavy", MemoryReserve: 4 * gi, MemoryLimit: 8 * gi, CPULimit: 6, DiskQuota: 40 * gi},
+		"light":   {Name: "light", MemoryReserve: 1 * gi, CPULimit: 2, DiskQuota: 15 * gi},
+		"default": {Name: "default", MemoryReserve: 2 * gi, CPULimit: 4, DiskQuota: 25 * gi},
+		"heavy":   {Name: "heavy", MemoryReserve: 4 * gi, CPULimit: 6, DiskQuota: 40 * gi},
 	}
+
+	// oldExampleLimits: memoryLimits the example (copied by install) used to pin.
+	oldExampleLimits = map[string]int64{"light": 2 * gi, "default": 4 * gi}
 )
 
 // Resolved is the fully concrete configuration the daemon runs with: every
@@ -92,6 +96,7 @@ type Resolved struct {
 	MetricsAddr    string // "" = disabled
 	CredentialsDir string
 	ReposDir       string
+	Instance       string
 	JobsDir        string // <DataDir>/jobs
 	CacheDir       string // <DataDir>/cache
 	LogLevel       slog.Level
@@ -247,6 +252,7 @@ func (r *resolver) resolve() Resolved {
 		Socket:         orStr(c.Socket, DefaultSocket),
 		CredentialsDir: orStr(c.CredentialsDir, DefaultCredentialsDir),
 		ReposDir:       orStr(c.ReposDir, DefaultReposDir),
+		Instance:       orStr(c.Instance, DefaultInstance),
 		MetricsAddr:    orStr(c.MetricsAddr, DefaultMetricsAddr),
 		LogLevel:       logLevel(c.LogLevel),
 	}
@@ -511,11 +517,22 @@ func (r *resolver) profiles(res ResolvedResources, maxJob time.Duration) map[str
 
 	for _, name := range slices.Sorted(maps.Keys(out)) {
 		p := out[name]
-		if p.MemoryReserve <= 0 || p.MemoryLimit <= 0 || p.CPULimit <= 0 {
-			r.fail("profile %s: memoryReserve, memoryLimit and cpuLimit must be positive", name)
+		if p.MemoryReserve <= 0 || p.MemoryLimit < 0 || p.CPULimit <= 0 {
+			r.fail("profile %s: memoryReserve and cpuLimit must be positive and memoryLimit must not be negative", name)
 			continue
 		}
-		if p.MemoryReserve > p.MemoryLimit {
+		explicitLimit := p.MemoryLimit != 0
+		if !explicitLimit {
+			if res.MemoryMax <= 0 {
+				r.fail("profile %s: memoryLimit is unset and resources.memoryMax is unknown; set one of them", name)
+				continue
+			}
+			p.MemoryLimit = res.MemoryMax
+		} else if old, ok := oldExampleLimits[name]; ok && p.MemoryLimit == old && p.MemoryLimit < res.MemoryMax {
+			r.warn("profile %s: memoryLimit %s (the old example value) OOM-kills jobs below resources.memoryMax %s; delete the line so jobs can burst to the slice limit",
+				name, FormatBytes(p.MemoryLimit), FormatBytes(res.MemoryMax))
+		}
+		if explicitLimit && p.MemoryReserve > p.MemoryLimit {
 			r.fail("profile %s: memoryReserve %s exceeds memoryLimit %s", name, FormatBytes(p.MemoryReserve), FormatBytes(p.MemoryLimit))
 			continue
 		}

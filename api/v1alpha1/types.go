@@ -148,13 +148,9 @@ type RepositoryStatus struct {
 	LastPreflight  *time.Time `json:"lastPreflight,omitempty"`
 	TokenExpiresAt *time.Time `json:"tokenExpiresAt,omitempty"`
 	CutoverActive  bool       `json:"cutoverActive,omitempty"`
-	// Jobs is every job preflight found in the workflows, with where it
-	// runs. Kept from the last preflight that could read the workflows.
-	Jobs []JobInfo `json:"jobs,omitempty"`
-	// NewJobs lists Lantern-compatible job keys absent from spec.jobs.known
-	// (added to a workflow after the selection was made). Empty when no
-	// selection was made.
-	NewJobs []string `json:"newJobs,omitempty"`
+	Jobs           []JobInfo  `json:"jobs,omitempty"`
+	NewJobs        []string   `json:"newJobs,omitempty"`
+	MemoryReserve  int64      `json:"memoryReserve,omitempty"`
 }
 
 // Job classes reported in JobInfo.Class.

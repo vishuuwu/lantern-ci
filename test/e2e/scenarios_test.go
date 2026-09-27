@@ -124,6 +124,7 @@ func TestHappyPath(t *testing.T) {
 	require.Equal(t, e.network, string(hc.NetworkMode))
 	labels := c.Config.Labels
 	require.Equal(t, "true", labels[executor.LabelManaged])
+	require.Equal(t, "e2e-"+e.suffix, labels[executor.LabelInstance], "a production lanternd (instance default) ignores it")
 	require.Equal(t, id, labels[executor.LabelRunner])
 	require.Equal(t, e.repo, labels[executor.LabelRepo])
 	require.Equal(t, "600", labels[executor.LabelTimeout])

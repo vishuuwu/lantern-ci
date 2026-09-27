@@ -23,6 +23,10 @@ credentialsDir: /etc/lantern/credentials
 reposDir: /etc/lantern/repos.d
 # debug | info | warn | error
 logLevel: info
+# Names this daemon. It only sees and touches runner containers labelled
+# dev.lantern.instance=<instance> (unlabelled ones belong to "default"), so a
+# second lanternd or a test suite on the same docker never interferes.
+instance: default
 
 resources:
   # systemd slice that every job container is placed in.
@@ -106,10 +110,15 @@ cache:
 # built in; defining one of them here overrides only the fields you set, and
 # a new name inherits unset fields from "default". Limits above the CI cpuset
 # or memoryMax are clamped (with a warning).
+#
+# Memory is burstable: memoryReserve is what admission counts, and jobs may
+# use up to resources.memoryMax (the slice cap) unless memoryLimit is set.
+# Lantern raises a repository's reserve to p90 x 1.2 of its last 10 job
+# peaks (status.memoryReserve).
 profiles:
   light:
     memoryReserve: 1Gi   # counted against memoryBudget at admission
-    memoryLimit: 2Gi     # hard container limit (swap disabled)
+    memoryLimit: ""      # hard container limit (no swap); "" = resources.memoryMax
     cpuLimit: 2          # CPU ceiling (CFS quota), not pinned cores
     diskQuota: 15Gi      # per-job quota on work dir + inner docker
     pidsLimit: 8192
@@ -117,7 +126,7 @@ profiles:
     timeout: 6h          # "" or 0 = runner.maxJobDuration
   default:
     memoryReserve: 2Gi
-    memoryLimit: 4Gi
+    memoryLimit: ""
     cpuLimit: 4
     diskQuota: 25Gi
     pidsLimit: 8192
@@ -125,7 +134,7 @@ profiles:
     timeout: 6h
   heavy:
     memoryReserve: 4Gi
-    memoryLimit: 8Gi
+    memoryLimit: ""
     cpuLimit: 6
     diskQuota: 40Gi
     pidsLimit: 8192
