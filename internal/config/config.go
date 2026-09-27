@@ -29,6 +29,18 @@ type Config struct {
 	Alerts    Alerts             `json:"alerts,omitempty"`
 	Defaults  RepoDefaults       `json:"defaults,omitempty"`
 	LogLevel  string             `json:"logLevel,omitempty"` // debug|info|warn|error
+	Console   Console            `json:"console,omitempty"`
+}
+
+// Console configures the web console.
+type Console struct {
+	// Addr is the console's listen address. Default 127.0.0.1:9480. "off"
+	// disables it. Session cookies are not marked Secure (plain HTTP), so
+	// keep it on loopback or put a TLS proxy in front.
+	Addr string `json:"addr,omitempty"`
+	// KeyFile holds the console API key (created on first start).
+	// Default <dir of credentialsDir>/console.key.
+	KeyFile string `json:"keyFile,omitempty"`
 }
 
 type Resources struct {

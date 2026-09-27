@@ -186,6 +186,7 @@ func (f *fakeControl) Status(context.Context) (core.SystemStatus, error) {
 }
 
 type harness struct {
+	srv    *Server
 	fake   *fakeControl
 	client *client.Client
 	raw    *http.Client
@@ -225,7 +226,7 @@ func startServer(t *testing.T, fake *fakeControl) *harness {
 	raw := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}}
-	return &harness{fake: fake, client: client.New(socket), raw: raw, socket: socket}
+	return &harness{srv: srv, fake: fake, client: client.New(socket), raw: raw, socket: socket}
 }
 
 func (h *harness) do(t *testing.T, method, path, body string) (int, wire.Error, string) {
@@ -574,4 +575,56 @@ func TestStatusAndRunnersUseLowerCamelJSON(t *testing.T) {
 	rs, err := h.client.Runners(ctx, "a")
 	require.NoError(t, err)
 	require.Equal(t, fake.runners, rs)
+}
+
+type fakeKeys struct {
+	mu  sync.Mutex
+	key string
+	err error
+}
+
+func (k *fakeKeys) Key() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.key
+}
+
+func (k *fakeKeys) Rotate() (string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.err != nil {
+		return "", k.err
+	}
+	k.key += "-rotated"
+	return k.key, nil
+}
+
+func TestConsoleKeyRoutes(t *testing.T) {
+	h := startServer(t, newFake())
+	ctx := context.Background()
+
+	_, err := h.client.ConsoleKey(ctx)
+	require.ErrorIs(t, err, core.ErrNotFound)
+	require.Contains(t, err.Error(), "web console is disabled")
+	_, err = h.client.RotateConsoleKey(ctx)
+	require.ErrorIs(t, err, core.ErrNotFound)
+
+	keys := &fakeKeys{key: "lk_one"}
+	h.srv.SetConsoleKeys(keys)
+	got, err := h.client.ConsoleKey(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "lk_one", got)
+	got, err = h.client.RotateConsoleKey(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "lk_one-rotated", got)
+	got, err = h.client.ConsoleKey(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "lk_one-rotated", got)
+
+	code, _, _ := h.do(t, http.MethodPost, "/v1/console/key", "")
+	require.Equal(t, http.StatusNotFound, code, "rotation needs the explicit /rotate route")
+
+	keys.err = errors.New("read-only file system")
+	_, err = h.client.RotateConsoleKey(ctx)
+	require.ErrorContains(t, err, "read-only file system")
 }

@@ -13,8 +13,19 @@
 | See runners (running and recent) | `lanternctl runners [NAME]` |
 | See events | `lanternctl events [NAME]` |
 | Follow daemon logs | `lantern logs -f` (`--all` adds mirror and firewall) |
+| Open the web console | `lanternctl ui url`, sign in with `lanternctl ui key` |
 
 Operators in the `lantern` group can use `lanternctl` without sudo: `sudo usermod -aG lantern $USER`, then log in again. **Treat membership as admin rights on Lantern.**
+
+## Web console
+
+`lanternd` serves a web console on `console.addr` (default `127.0.0.1:9480`; `off` disables it). It covers onboarding, per-job selection, token replacement, suspend/resume, runs, checks and events.
+
+- **Key.** One API key, no user accounts. It lives in `console.keyFile` (default `/etc/lantern/console.key`, `lk_…`), created on first start with mode 0640 and group `lantern` (0600 when the group is missing). If the daemon cannot write there (the systemd unit only grants the credentials directory), it uses `<credentialsDir>/console.key` and logs a warning. `lanternctl ui key` prints the key; `lanternctl ui key --rotate` replaces it and signs every browser out. Both go through the control socket, so the `lantern` group is what guards the key.
+- **Sessions.** Browsers get an HttpOnly, SameSite=Strict cookie that lasts 7 days ("remember me") or until the browser closes. It is an HMAC over its expiry keyed by the API key, so rotating the key ends every session. Sign-in attempts are limited to 10 a minute.
+- **Scripts.** `curl -H "Authorization: Bearer $(lanternctl ui key)" http://127.0.0.1:9480/api/status`. Mutating requests also need `-H 'X-Lantern-Console: 1'`.
+- **Remote access.** The console speaks plain HTTP. Keep it on loopback and use `ssh -L 9480:127.0.0.1:9480 HOST`, or put a TLS proxy in front. `lanternd config check` warns about a non-loopback address.
+- **If it does not start** (for example, the port is taken), the runner service keeps going. `lanternctl ui url` then says the console is disabled; the reason is in `lantern logs`.
 
 ## Start, stop, drain
 
@@ -211,6 +222,7 @@ Work down this list:
 
 1. `lanternctl describe repo NAME`. Is the phase `Ready`? Blocked conditions come with a fix.
 2. **Labels.** The job's `runs-on` must be a subset of `spec.labels`. `WorkflowsCompatible` lists the jobs that will never match (`UnservedLabel`), and the jobs that stay on GitHub-hosted runners (`HostedLabel`).
+   **Job selection.** A `JobSkipped` event (`lanternctl events NAME`) means `spec.jobs` left that job for other runners: it is unticked, or new while `newJobs: manual`. Tick it in the console (Jobs tab) or edit `spec.jobs.run`.
 3. **Admission.** `lanternctl status` shows `Last Denial`. Memory budget, disk or pressure keeps jobs in Lantern's queue (the repository's `Pending Jobs`).
 4. **Breaker open, or the repository suspended** (`spec.suspend`, or a drain that was never resumed: run `lantern up`).
 5. **Runner group or org policy.** Check `ActionsPolicyOK`.

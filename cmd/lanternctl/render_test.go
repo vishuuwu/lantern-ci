@@ -78,10 +78,11 @@ func fixtureRepo() v1alpha1.Repository {
 }
 
 func fixtureRunners() []core.RunnerRecord {
-	exit := 66
+	exit, zero := 66, 0
 	return []core.RunnerRecord{
 		{ID: "lnt-notetaker-0a1b2c3d", RepoName: "notetaker", State: "busy", JobName: "test", WorkflowRef: "ci.yml", ContainerID: "4f1d2e3c4b5a69788796a5b4", LeaseID: "l-01", TicketMem: 2 << 30, CreatedAt: *ago(3 * time.Minute)},
 		{ID: "lnt-notetaker-9f8e7d6c", RepoName: "notetaker", State: "failed", CreatedAt: *ago(40 * time.Minute), ExitCode: &exit, Infra: true, Reason: "runner failed to register", TicketMem: 1 << 30},
+		{ID: "lnt-notetaker-5e6f7a8b", RepoName: "notetaker", State: "done", JobName: "lint", WorkflowRef: "ci.yml", CreatedAt: *ago(55 * time.Minute), ExitCode: &zero, JobResult: "failed", TicketMem: 1 << 30},
 	}
 }
 

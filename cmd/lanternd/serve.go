@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/user"
@@ -25,6 +26,7 @@ import (
 	"github.com/fastcode/lantern/internal/breaker"
 	"github.com/fastcode/lantern/internal/cache"
 	"github.com/fastcode/lantern/internal/config"
+	"github.com/fastcode/lantern/internal/console"
 	"github.com/fastcode/lantern/internal/controller"
 	"github.com/fastcode/lantern/internal/core"
 	"github.com/fastcode/lantern/internal/credentials"
@@ -142,8 +144,20 @@ func serve(ctx context.Context, configPath string) error {
 		return err
 	}
 
+	var consoleKeys *console.KeyStore
+	if cfg.Console.Addr != "" {
+		consoleKeys, err = console.OpenKeyStore(cfg.Console.KeyFile, console.KeyStoreOptions{}, logger.With("component", "console"))
+		if err != nil {
+			// The console is optional: CI keeps running without it.
+			logger.Error("web console disabled", "err", err)
+		}
+	}
+
 	settings := controller.SettingsFromConfig(cfg, res.facts, statusWarnings(res.warnings, cfg.Runner.RuntimeWarnings, exec.Warnings(), exec.ResolvedRuntime()), version)
 	settings.Runtime = exec.ResolvedRuntime()
+	if consoleKeys != nil {
+		settings.ConsoleURL = consoleURL(cfg.Console.Addr)
+	}
 	ctrl, err := controller.New(controller.Deps{
 		Store:           st,
 		Creds:           creds,
@@ -179,8 +193,31 @@ func serve(ctx context.Context, configPath string) error {
 
 	goRun("admission", adm.Run)
 	goRun("controller", ctrl.Run)
+	apiSrv := api.NewServer(ctrl, logger.With("component", "api"))
+	if consoleKeys != nil {
+		consoleSrv, err := console.New(console.Options{
+			Control: ctrl,
+			Keys:    consoleKeys,
+			Assets:  console.Assets(),
+			Logger:  logger.With("component", "console"),
+		})
+		if err != nil {
+			return err
+		}
+		apiSrv.SetConsoleKeys(consoleKeys)
+		// Not goRun: a console that cannot listen (port taken) must not
+		// take the runner service down with it.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := consoleSrv.Serve(runCtx, cfg.Console.Addr); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("web console stopped", "addr", cfg.Console.Addr, "err", err)
+				apiSrv.SetConsoleKeys(nil)
+			}
+		}()
+	}
 	goRun("api", func(ctx context.Context) error {
-		return api.NewServer(ctrl, logger.With("component", "api")).ServeUnix(ctx, cfg.Socket, 0o660, lookupGID(socketGroup))
+		return apiSrv.ServeUnix(ctx, cfg.Socket, 0o660, lookupGID(socketGroup))
 	})
 	if cfg.MetricsAddr != "" {
 		goRun("metrics", func(ctx context.Context) error {
@@ -195,7 +232,7 @@ func serve(ctx context.Context, configPath string) error {
 
 	applyReposDir(runCtx, ctrl, cfg.ReposDir, logger)
 	ready.Store(true)
-	logger.Info("lanternd ready", "socket", cfg.Socket, "metrics", cfg.MetricsAddr, "runtime", settings.Runtime)
+	logger.Info("lanternd ready", "socket", cfg.Socket, "metrics", cfg.MetricsAddr, "console", settings.ConsoleURL, "runtime", settings.Runtime)
 
 	var runErr error
 	select {
@@ -231,6 +268,10 @@ func applyReposDir(ctx context.Context, ctrl core.Control, dir string, logger *s
 		return
 	}
 	manifests, err := v1alpha1.ReadManifests([]string{dir}, nil)
+	if errors.Is(err, v1alpha1.ErrNoManifests) {
+		logger.Debug("repos dir has no manifests", "dir", dir) // the packaged default
+		return
+	}
 	if err != nil {
 		logger.Warn("repos dir unreadable", "dir", dir, "err", err)
 		return
@@ -259,6 +300,18 @@ func serveHTTP(ctx context.Context, addr string, h http.Handler) error {
 	case err := <-errc:
 		return err
 	}
+}
+
+// consoleURL is the address to open in a browser for listen address addr.
+func consoleURL(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 func lookupGID(name string) int {

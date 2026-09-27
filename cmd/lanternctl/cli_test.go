@@ -22,10 +22,11 @@ import (
 
 // fakeControl is a minimal in-memory core.Control for end-to-end CLI tests.
 type fakeControl struct {
-	mu        sync.Mutex
-	repos     map[string]v1alpha1.Repository
-	creds     map[string]core.Credential
-	preflight v1alpha1.RepositoryStatus
+	mu         sync.Mutex
+	repos      map[string]v1alpha1.Repository
+	creds      map[string]core.Credential
+	preflight  v1alpha1.RepositoryStatus
+	consoleURL string
 }
 
 var _ core.Control = (*fakeControl)(nil)
@@ -105,10 +106,17 @@ func (f *fakeControl) ListCredentials(context.Context) ([]string, error) {
 func (f *fakeControl) Runners(context.Context, string) ([]core.RunnerRecord, error) { return nil, nil }
 func (f *fakeControl) Events(context.Context, string, int) ([]core.Event, error)    { return nil, nil }
 func (f *fakeControl) Status(context.Context) (core.SystemStatus, error) {
-	return core.SystemStatus{Version: "v9"}, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return core.SystemStatus{Version: "v9", ConsoleURL: f.consoleURL}, nil
 }
 
 func startDaemon(t *testing.T) (*fakeControl, string) {
+	t.Helper()
+	return startDaemonWith(t, nil)
+}
+
+func startDaemonWith(t *testing.T, keys api.ConsoleKeys) (*fakeControl, string) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "lntctl")
 	require.NoError(t, err)
@@ -117,7 +125,11 @@ func startDaemon(t *testing.T) (*fakeControl, string) {
 	fake := &fakeControl{repos: map[string]v1alpha1.Repository{}, creds: map[string]core.Credential{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- api.NewServer(fake, nil).ServeUnix(ctx, socket, 0o600, -1) }()
+	srv := api.NewServer(fake, nil)
+	if keys != nil {
+		srv.SetConsoleKeys(keys)
+	}
+	go func() { done <- srv.ServeUnix(ctx, socket, 0o600, -1) }()
 	t.Cleanup(func() { cancel(); <-done })
 	require.Eventually(t, func() bool {
 		c, err := net.Dial("unix", socket)
@@ -320,4 +332,55 @@ func TestCRDCommand(t *testing.T) {
 	r := runCLI(t, "/unused", "", "crd")
 	require.Equal(t, 0, r.code)
 	require.Equal(t, string(v1alpha1.CRD()), r.stdout)
+}
+
+type fakeKeys struct {
+	mu  sync.Mutex
+	key string
+}
+
+func (k *fakeKeys) Key() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.key
+}
+
+func (k *fakeKeys) Rotate() (string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.key = "lk_rotated"
+	return k.key, nil
+}
+
+func TestUICommands(t *testing.T) {
+	fake, socket := startDaemonWith(t, &fakeKeys{key: "lk_first"})
+
+	r := runCLI(t, socket, "", "ui", "key")
+	require.Equal(t, 0, r.code, r.stderr)
+	require.Equal(t, "lk_first\n", r.stdout)
+
+	r = runCLI(t, socket, "", "ui", "key", "--rotate")
+	require.Equal(t, 0, r.code, r.stderr)
+	require.Equal(t, "lk_rotated\n", r.stdout)
+	require.Contains(t, r.stderr, "signed out")
+
+	r = runCLI(t, socket, "", "ui", "key", "-o", "json")
+	require.Equal(t, 0, r.code, r.stderr)
+	require.JSONEq(t, `{"key":"lk_rotated"}`, r.stdout)
+
+	r = runCLI(t, socket, "", "ui", "url")
+	require.Equal(t, 1, r.code)
+	require.Contains(t, r.stderr, "web console is disabled")
+
+	fake.mu.Lock()
+	fake.consoleURL = "http://127.0.0.1:9480"
+	fake.mu.Unlock()
+	r = runCLI(t, socket, "", "ui", "url")
+	require.Equal(t, 0, r.code, r.stderr)
+	require.Equal(t, "http://127.0.0.1:9480\n", r.stdout)
+
+	_, plain := startDaemon(t)
+	r = runCLI(t, plain, "", "ui", "key")
+	require.Equal(t, 1, r.code)
+	require.Contains(t, r.stderr, "web console is disabled")
 }

@@ -124,6 +124,8 @@ type resolvedSummary struct {
 	Quota        string   `json:"quota"`
 	Profiles     []string `json:"profiles"`
 	Warnings     []string `json:"warnings"`
+	ConsoleAddr  string   `json:"consoleAddr"`    // "" = disabled
+	ConsoleKey   string   `json:"consoleKeyFile"` // path, never the key
 }
 
 func summarize(r resolved) resolvedSummary {
@@ -137,6 +139,7 @@ func summarize(r resolved) resolvedSummary {
 		Credentials: c.CredentialsDir, ReposDir: c.ReposDir,
 		Image: c.Runner.Image, Runtime: c.Runner.Runtime, Network: c.Runner.Network,
 		Quota: c.Disk.Quota, Warnings: r.warnings,
+		ConsoleAddr: c.Console.Addr, ConsoleKey: c.Console.KeyFile,
 	}
 	for name := range c.Profiles {
 		s.Profiles = append(s.Profiles, name)
@@ -164,6 +167,7 @@ func printResolved(w io.Writer, r resolved, asJSON bool) error {
 		{"data dir", s.DataDir},
 		{"socket", s.Socket},
 		{"metrics", firstNonEmpty(s.MetricsAddr, "disabled")},
+		{"console", firstNonEmpty(s.ConsoleAddr, "disabled")},
 		{"image", s.Image},
 		{"runtime", s.Runtime},
 		{"quota", s.Quota},

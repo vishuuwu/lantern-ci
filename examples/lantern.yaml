@@ -156,3 +156,13 @@ defaults:
   profile: default
   # How often preflight re-checks each repository.
   preflightInterval: 6h
+
+console:
+  # Web console (http://127.0.0.1:9480). "off" disables it. It serves plain
+  # HTTP with a session cookie, so keep it on loopback (reach it with an SSH
+  # tunnel) or put a TLS proxy in front.
+  addr: 127.0.0.1:9480
+  # API key for signing in, created on first start ("lk_..."). Show it with
+  # `lanternctl ui key`, replace it with `lanternctl ui key --rotate`.
+  # "" = <credentialsDir>/console.key, i.e. /etc/lantern/credentials/console.key.
+  keyFile: ""

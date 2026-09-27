@@ -238,9 +238,9 @@ func renderDescribe(w io.Writer, r v1alpha1.Repository, runners []core.RunnerRec
 	if len(runners) == 0 {
 		fmt.Fprintln(tw, "  "+none)
 	} else {
-		row(tw, "  ID", "STATE", "JOB", "AGE")
+		row(tw, "  ID", "STATE", "JOB", "RESULT", "AGE")
 		for _, rn := range runners {
-			row(tw, "  "+rn.ID, rn.State, orNone(rn.JobName), humanDuration(now.Sub(rn.CreatedAt)))
+			row(tw, "  "+rn.ID, rn.State, orNone(rn.JobName), orNone(rn.JobResult), humanDuration(now.Sub(rn.CreatedAt)))
 		}
 	}
 
@@ -379,13 +379,13 @@ func renderPreflight(w io.Writer, r v1alpha1.Repository, now time.Time) {
 
 func renderRunners(w io.Writer, runners []core.RunnerRecord, now time.Time, wide bool) {
 	tw := newTabWriter(w)
-	header := []string{"ID", "REPO", "STATE", "JOB", "AGE"}
+	header := []string{"ID", "REPO", "STATE", "JOB", "RESULT", "AGE"}
 	if wide {
 		header = append(header, "WORKFLOW", "CONTAINER", "LEASE", "MEMORY", "EXIT", "REASON")
 	}
 	row(tw, header...)
 	for _, r := range runners {
-		cells := []string{r.ID, r.RepoName, r.State, orNone(r.JobName), humanDuration(now.Sub(r.CreatedAt))}
+		cells := []string{r.ID, r.RepoName, r.State, orNone(r.JobName), orNone(r.JobResult), humanDuration(now.Sub(r.CreatedAt))}
 		if wide {
 			exit := "-"
 			if r.ExitCode != nil {

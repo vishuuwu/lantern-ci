@@ -81,6 +81,7 @@ func newRootCmd(a *app) *cobra.Command {
 		newEventsCmd(a),
 		newStatusCmd(a),
 		newCredsCmd(a),
+		newUICmd(a),
 		newCRDCmd(a),
 		newInitCmd(a),
 		newVersionCmd(a),

@@ -16,6 +16,7 @@ import (
 	"maps"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/fastcode/lantern/api/v1alpha1"
@@ -40,6 +41,28 @@ type Server struct {
 	ctrl    core.Control
 	log     *slog.Logger
 	handler http.Handler
+	keys    atomic.Pointer[consoleKeysBox]
+}
+
+// ConsoleKeys is the web console's API key store (internal/console). The
+// socket serves it so `lanternctl ui key` can print and rotate the key.
+type ConsoleKeys interface {
+	// Key returns the current key.
+	Key() string
+	// Rotate replaces the key, which signs out every console session.
+	Rotate() (string, error)
+}
+
+type consoleKeysBox struct{ ConsoleKeys }
+
+// SetConsoleKeys enables /v1/console/key. Without it (console disabled)
+// those routes answer 404.
+func (s *Server) SetConsoleKeys(k ConsoleKeys) {
+	if k == nil {
+		s.keys.Store(nil)
+		return
+	}
+	s.keys.Store(&consoleKeysBox{k})
 }
 
 // NewServer builds the API handler for ctrl.
@@ -65,6 +88,8 @@ func NewServer(ctrl core.Control, logger *slog.Logger) *Server {
 	mux.HandleFunc("GET /v1/credentials", s.listCredentials)
 	mux.HandleFunc("PUT /v1/credentials/{ref}", s.setCredential)
 	mux.HandleFunc("DELETE /v1/credentials/{ref}", s.deleteCredential)
+	mux.HandleFunc("GET /v1/console/key", s.consoleKey)
+	mux.HandleFunc("POST /v1/console/key/rotate", s.rotateConsoleKey)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, fmt.Errorf("no route for %s %s: %w", r.Method, r.URL.Path, core.ErrNotFound))
 	})
@@ -259,6 +284,38 @@ func (s *Server) deleteCredential(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) consoleKeys() (ConsoleKeys, error) {
+	b := s.keys.Load()
+	if b == nil {
+		return nil, fmt.Errorf("the web console is disabled (console.addr is off, or it failed to start; see the lanternd log): %w", core.ErrNotFound)
+	}
+	return b.ConsoleKeys, nil
+}
+
+func (s *Server) consoleKey(w http.ResponseWriter, _ *http.Request) {
+	k, err := s.consoleKeys()
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, wire.ConsoleKey{Key: k.Key()})
+}
+
+func (s *Server) rotateConsoleKey(w http.ResponseWriter, _ *http.Request) {
+	k, err := s.consoleKeys()
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	key, err := k.Rotate()
+	if err != nil {
+		writeError(w, fmt.Errorf("rotating the console key: %w", err))
+		return
+	}
+	s.log.Info("console key rotated; all console sessions are signed out")
+	writeJSON(w, http.StatusOK, wire.ConsoleKey{Key: key})
+}
+
 // Credential types accepted by the API.
 const (
 	CredentialPAT = "pat"
@@ -312,6 +369,13 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return true
 }
+
+// WriteJSON writes v as a JSON response with status.
+func WriteJSON(w http.ResponseWriter, status int, v any) { writeJSON(w, status, v) }
+
+// WriteError writes err as the API's JSON error body, mapping core errors
+// to HTTP statuses. The web console shares it.
+func WriteError(w http.ResponseWriter, err error) { writeError(w, err) }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")

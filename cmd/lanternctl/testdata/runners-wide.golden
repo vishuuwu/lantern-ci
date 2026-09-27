@@ -1,3 +1,4 @@
-ID                       REPO        STATE    JOB      AGE    WORKFLOW   CONTAINER      LEASE    MEMORY   EXIT         REASON
-lnt-notetaker-0a1b2c3d   notetaker   busy     test     3m0s   ci.yml     4f1d2e3c4b5a   l-01     2.0Gi    -            <none>
-lnt-notetaker-9f8e7d6c   notetaker   failed   <none>   40m    <none>     <none>         <none>   1.0Gi    66 (infra)   runner failed to register
+ID                       REPO        STATE    JOB      RESULT   AGE    WORKFLOW   CONTAINER      LEASE    MEMORY   EXIT         REASON
+lnt-notetaker-0a1b2c3d   notetaker   busy     test     <none>   3m0s   ci.yml     4f1d2e3c4b5a   l-01     2.0Gi    -            <none>
+lnt-notetaker-9f8e7d6c   notetaker   failed   <none>   <none>   40m    <none>     <none>         <none>   1.0Gi    66 (infra)   runner failed to register
+lnt-notetaker-5e6f7a8b   notetaker   done     lint     failed   55m    ci.yml     <none>         <none>   1.0Gi    0            <none>

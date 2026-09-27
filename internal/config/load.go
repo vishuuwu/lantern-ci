@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"sigs.k8s.io/yaml"
@@ -56,6 +58,11 @@ var (
 
 // Validate performs the checks that need no host facts: syntax of sizes,
 // cpusets and enums, and value ranges. All problems are reported together.
+// maxSocketPathLen is the longest unix socket path Linux accepts: sun_path
+// holds 108 bytes including the terminating NUL. Longer paths fail at
+// listen time with a bare "invalid argument".
+const maxSocketPathLen = 107
+
 func (c Config) Validate() error {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
@@ -64,10 +71,15 @@ func (c Config) Validate() error {
 		{"dataDir", c.DataDir}, {"stateDB", c.StateDB}, {"socket", c.Socket},
 		{"credentialsDir", c.CredentialsDir}, {"reposDir", c.ReposDir},
 		{"alerts.slackWebhookFile", c.Alerts.SlackWebhookFile},
+		{"console.keyFile", c.Console.KeyFile},
 	} {
 		if f.path != "" && !filepath.IsAbs(f.path) {
 			fail("%s: %q must be an absolute path", f.name, f.path)
 		}
+	}
+	if n := len(c.Socket); n > maxSocketPathLen {
+		fail("socket path is %d bytes; unix sockets allow at most %d — use a shorter path such as %s",
+			n, maxSocketPathLen, DefaultSocket)
 	}
 	size := func(field, v string) {
 		if v == "" {
@@ -193,6 +205,13 @@ func (c Config) Validate() error {
 		}
 	}
 	oneOf("logLevel", c.LogLevel, validLogLevels)
+	if a := c.Console.Addr; a != "" && a != "off" {
+		if _, port, err := net.SplitHostPort(a); err != nil {
+			fail("console.addr: %q must be host:port or \"off\": %v", a, err)
+		} else if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			fail("console.addr: %q has an invalid port", a)
+		}
+	}
 
 	return errors.Join(errs...)
 }

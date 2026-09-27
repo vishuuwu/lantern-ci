@@ -174,6 +174,21 @@ func (c *Client) DeleteCredential(ctx context.Context, ref string) error {
 	return c.do(ctx, http.MethodDelete, "/v1/credentials/"+url.PathEscape(ref), nil, nil, nil)
 }
 
+// ConsoleKey returns the web console's API key.
+func (c *Client) ConsoleKey(ctx context.Context) (string, error) {
+	var out wire.ConsoleKey
+	err := c.do(ctx, http.MethodGet, "/v1/console/key", nil, nil, &out)
+	return out.Key, err
+}
+
+// RotateConsoleKey replaces the web console's API key, signing out every
+// console session, and returns the new key.
+func (c *Client) RotateConsoleKey(ctx context.Context) (string, error) {
+	var out wire.ConsoleKey
+	err := c.do(ctx, http.MethodPost, "/v1/console/key/rotate", nil, nil, &out)
+	return out.Key, err
+}
+
 func repoPath(name, suffix string) string {
 	return "/v1/repositories/" + url.PathEscape(name) + suffix
 }

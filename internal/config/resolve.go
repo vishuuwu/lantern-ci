@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ const (
 	DefaultDataDir           = "/var/lib/lantern"
 	DefaultSocket            = "/run/lantern/lantern.sock"
 	DefaultMetricsAddr       = "127.0.0.1:9477"
+	DefaultConsoleAddr       = "127.0.0.1:9480"
 	DefaultCredentialsDir    = "/etc/lantern/credentials"
 	DefaultReposDir          = "/etc/lantern/repos.d"
 	DefaultSlice             = "lantern.slice"
@@ -102,6 +104,20 @@ type Resolved struct {
 	Breaker   ResolvedBreaker
 	Alerts    ResolvedAlerts
 	Defaults  ResolvedRepoDefaults
+	Console   ResolvedConsole
+}
+
+// ResolvedConsole is the web console's resolved configuration.
+type ResolvedConsole struct {
+	Addr    string // "" = disabled
+	KeyFile string
+}
+
+// DefaultConsoleKeyFile is where the console key lives unless configured:
+// inside the credentials directory, the one place under /etc the hardened
+// unit lets the daemon write. lanternctl reads it through the socket.
+func DefaultConsoleKeyFile(credentialsDir string) string {
+	return filepath.Join(filepath.Clean(credentialsDir), "console.key")
 }
 
 type ResolvedResources struct {
@@ -194,6 +210,19 @@ type resolver struct {
 	errs     []error
 }
 
+// loopbackAddr reports whether host:port listens on loopback only.
+func loopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (r *resolver) warn(format string, args ...any) {
 	r.warnings = append(r.warnings, fmt.Sprintf(format, args...))
 }
@@ -227,6 +256,16 @@ func (r *resolver) resolve() Resolved {
 	out.CacheDir = filepath.Join(out.DataDir, "cache")
 	if c.MetricsAddr == "off" {
 		out.MetricsAddr = ""
+	}
+	out.Console = ResolvedConsole{
+		Addr:    orStr(c.Console.Addr, DefaultConsoleAddr),
+		KeyFile: orStr(c.Console.KeyFile, DefaultConsoleKeyFile(out.CredentialsDir)),
+	}
+	if c.Console.Addr == "off" {
+		out.Console.Addr = ""
+	}
+	if out.Console.Addr != "" && !loopbackAddr(out.Console.Addr) {
+		r.warn("console.addr %s is not a loopback address; the console speaks plain HTTP, so put a TLS proxy in front of it", out.Console.Addr)
 	}
 
 	out.Resources = r.resources()

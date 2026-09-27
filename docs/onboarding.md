@@ -117,7 +117,24 @@ spec:
   cutover:
     variable: LANTERN_RUNNER   # the repo variable toggled by cutover/rollback
   suspend: false               # true: accept no new jobs (running jobs finish)
+  jobs:                        # optional per-job selection (the console writes it)
+    newJobs: auto              # auto (default): jobs added to a workflow later run here; manual: they don't
+    run:                       # "<file>:<job-id>" keys Lantern accepts
+      - ci.yml:tests
+    known:                     # every Lantern-compatible key when the selection was made
+      - ci.yml:tests
+      - ci.yml:lint            # known but not in run: left for other runners
 ```
+
+`spec.jobs` decides which of the jobs GitHub offers Lantern takes. Without `run` and `known`, Lantern takes every job whose `runs-on` matches its labels. With a selection:
+
+| The offered job is... | Lantern |
+|---|---|
+| in `run` | takes it |
+| in `known` but not in `run` | leaves it for other runners (event `JobSkipped`) |
+| in neither (added later), or not recognisable | takes it when `newJobs: auto`, leaves it when `manual` |
+
+Lantern recognises a job from its workflow file and display name, using the job list of the last preflight (`status.jobs`). `status.newJobs` lists Lantern-compatible jobs that are not in `known` yet, so you can decide about them.
 
 The profiles (from `lantern.yaml`) set the per-job reservation used for admission, plus the hard limits:
 
@@ -135,6 +152,15 @@ lanternctl describe repo notetaker
 ```
 
 `apply` stores the resource and runs preflight. Preflight runs again every 6h (`defaults.preflightInterval`), on demand with `lanternctl preflight NAME`, and whenever the spec changes.
+
+## Onboarding from the web console
+
+The console (`lanternctl ui url`, default `http://127.0.0.1:9480`) does steps 1–3 in a wizard. Sign in with the key from `lanternctl ui key`. From another machine, tunnel it: `ssh -L 9480:127.0.0.1:9480 HOST`.
+
+1. **Link:** paste the repository URL and a fine-grained PAT. Nothing is stored yet: the console runs a dry-run preflight with the token held in memory (`POST /api/preview`).
+2. **Verify:** the preflight conditions and findings. When you give no labels, the console suggests the self-hosted label set most of your jobs already use (for example `[self-hosted, lighthouse-ci]`), else `[self-hosted, lantern]`.
+3. **Jobs:** every job, grouped by workflow. Lantern-compatible jobs are ticked. Jobs on GitHub-hosted runners show the one-line `runs-on` change that moves them; Lantern never writes to your repository. Deploy-looking jobs and jobs that need other runners can't be ticked. Choose what happens to jobs added later (`newJobs`, default auto).
+4. **Review:** saving stores the token as credential `<name>-token` and applies the Repository with `spec.jobs`.
 
 ## Reading describe
 

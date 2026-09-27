@@ -91,6 +91,15 @@ func TestLoadErrors(t *testing.T) {
 	require.ErrorContains(t, err, "read config")
 }
 
+func TestValidateSocketPathLength(t *testing.T) {
+	sock := func(n int) string { return "/" + strings.Repeat("s", n-1) }
+	require.NoError(t, Config{Socket: sock(107)}.Validate())
+	err := Config{Socket: sock(108)}.Validate()
+	require.EqualError(t, err, "socket path is 108 bytes; unix sockets allow at most 107 — use a shorter path such as /run/lantern/lantern.sock")
+	_, _, err = Resolve(Config{Socket: sock(200)}, hostFacts())
+	require.ErrorContains(t, err, "socket path is 200 bytes")
+}
+
 func TestValidateReportsAllProblems(t *testing.T) {
 	err := Config{DataDir: "rel", LogLevel: "loud", Runner: Runner{Runtime: "x"}}.Validate()
 	require.ErrorContains(t, err, "dataDir")
@@ -431,4 +440,41 @@ func TestExampleConfig(t *testing.T) {
 	want, _, err := Resolve(Config{}, hostFacts())
 	require.NoError(t, err)
 	require.Equal(t, want, got, "examples/lantern.yaml must show the defaults")
+}
+
+func TestResolveConsole(t *testing.T) {
+	tests := []struct {
+		name     string
+		cfg      Config
+		want     ResolvedConsole
+		wantWarn string
+		wantErr  string
+	}{
+		{name: "defaults", want: ResolvedConsole{Addr: "127.0.0.1:9480", KeyFile: "/etc/lantern/credentials/console.key"}},
+		{name: "key follows credentialsDir", cfg: Config{CredentialsDir: "/srv/lantern/creds/"},
+			want: ResolvedConsole{Addr: "127.0.0.1:9480", KeyFile: "/srv/lantern/creds/console.key"}},
+		{name: "off", cfg: Config{Console: Console{Addr: "off"}}, want: ResolvedConsole{KeyFile: "/etc/lantern/credentials/console.key"}},
+		{name: "explicit", cfg: Config{Console: Console{Addr: "[::1]:8080", KeyFile: "/run/k"}}, want: ResolvedConsole{Addr: "[::1]:8080", KeyFile: "/run/k"}},
+		{name: "non-loopback warns", cfg: Config{Console: Console{Addr: "0.0.0.0:9480"}},
+			want: ResolvedConsole{Addr: "0.0.0.0:9480", KeyFile: "/etc/lantern/credentials/console.key"}, wantWarn: "not a loopback address"},
+		{name: "bad addr", cfg: Config{Console: Console{Addr: "9480"}}, wantErr: "console.addr"},
+		{name: "bad port", cfg: Config{Console: Console{Addr: "127.0.0.1:http"}}, wantErr: "invalid port"},
+		{name: "relative key file", cfg: Config{Console: Console{KeyFile: "console.key"}}, wantErr: "console.keyFile"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, warnings, err := Resolve(tt.cfg, hostFacts())
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, r.Console)
+			if tt.wantWarn != "" {
+				require.Contains(t, strings.Join(warnings, "\n"), tt.wantWarn)
+			} else {
+				require.NotContains(t, strings.Join(warnings, "\n"), "console")
+			}
+		})
+	}
 }

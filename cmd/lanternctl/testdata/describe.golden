@@ -49,9 +49,10 @@ Findings:
     [WorkflowsCompatible/HostedLabel] lint.yml:8 job lint
       runs-on ubuntu-latest stays on GitHub.
 Runners:
-  ID                       STATE    JOB      AGE
-  lnt-notetaker-0a1b2c3d   busy     test     3m0s
-  lnt-notetaker-9f8e7d6c   failed   <none>   40m
+  ID                       STATE    JOB      RESULT   AGE
+  lnt-notetaker-0a1b2c3d   busy     test     <none>   3m0s
+  lnt-notetaker-9f8e7d6c   failed   <none>   <none>   40m
+  lnt-notetaker-5e6f7a8b   done     lint     failed   55m
 Events:
   TYPE      REASON            AGE   MESSAGE
   Normal    Applied           7d    Repository created.

@@ -46,3 +46,9 @@ type ApplyResponse struct {
 type List[T any] struct {
 	Items []T `json:"items"`
 }
+
+// ConsoleKey is returned by GET /v1/console/key and
+// POST /v1/console/key/rotate.
+type ConsoleKey struct {
+	Key string `json:"key"`
+}
