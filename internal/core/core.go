@@ -124,9 +124,9 @@ type PSI struct {
 type HostFacts struct {
 	NumCPU          int
 	MemTotal        int64
-	OtherMemoryMin  int64  // sum of MemoryMin of non-lantern slices
+	OtherMemoryMin  int64 // sum of MemoryMin of non-lantern slices
 	CgroupV2        bool
-	SystemdCgroup   bool   // docker uses systemd cgroup driver
+	SystemdCgroup   bool // docker uses systemd cgroup driver
 	DockerRuntimes  []string
 	DataDirFS       string // filesystem type
 	XFSProjectQuota bool
@@ -259,13 +259,13 @@ type TokenInfo struct {
 }
 
 type ActionsPolicy struct {
-	Enabled               bool
-	AllowedActions        string // all | local_only | selected
-	ForkApproval          string // first_time_contributors_new_to_github | first_time_contributors | all_external_contributors | ""
-	SHAPinningRequired    bool
-	DefaultWorkflowPerms  string
-	CanApprovePRReviews   bool
-	Unknown               []string // fields we could not read (permission missing)
+	Enabled              bool
+	AllowedActions       string // all | local_only | selected
+	ForkApproval         string // first_time_contributors_new_to_github | first_time_contributors | all_external_contributors | ""
+	SHAPinningRequired   bool
+	DefaultWorkflowPerms string
+	CanApprovePRReviews  bool
+	Unknown              []string // fields we could not read (permission missing)
 }
 
 type GitHubRunner struct {
@@ -291,7 +291,7 @@ type PreflightResult struct {
 // Store persists desired state, status, runners and events.
 type Store interface {
 	UpsertRepository(ctx context.Context, r v1alpha1.Repository) (v1alpha1.Repository, error) // bumps generation on spec change
-	GetRepository(ctx context.Context, name string) (v1alpha1.Repository, error)             // ErrNotFound
+	GetRepository(ctx context.Context, name string) (v1alpha1.Repository, error)              // ErrNotFound
 	ListRepositories(ctx context.Context) ([]v1alpha1.Repository, error)
 	DeleteRepository(ctx context.Context, name string) error
 	UpdateStatus(ctx context.Context, name string, st v1alpha1.RepositoryStatus) error
