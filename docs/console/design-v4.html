@@ -1,0 +1,724 @@
+<title>Lantern Console Design</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Tokens from design.md. Single cream theme by design ("cream-throughout is a system contract"). */
+:root{
+  color-scheme:light;
+  --canvas:#f8f3e8; --surface-soft:#f1ebde; --surface-card:#ebe4d4; --surface-strong:#ded6c3;
+  --hairline:#dcd5c6; --primary:#0a0a0a; --on-primary:#ffffff;
+  --ink:#0a0a0a; --body-strong:#1a1a1a; --body:#3a3a3a; --muted:#66625a; --muted-soft:#98938a;
+  --teal:#1f3634; --sage:#5d7a6e; --ochre:#a8822f; --brick:#8e4a3c; --slate:#3d4448;
+  --success:#2f7d52; --warning:#a8701c; --error:#a63d3d;
+  --success-ink:#23603f; --warning-ink:#7d5313; --error-ink:#8a2f2f;
+  --r-xs:2px; --r-sm:3px; --r-md:5px; --r-lg:6px; --r-xl:8px; --r-pill:4px;
+  --s-xxs:4px; --s-xs:8px; --s-sm:12px; --s-md:16px; --s-lg:24px; --s-xl:32px; --s-xxl:48px; --s-section:96px;
+  --sans:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--body);font:400 16px/1.55 var(--sans);padding-inline:16px;padding-block:0 var(--s-section)}
+.wrap{max-width:1280px;margin:0 auto}
+h1,h2,h3,h4{margin:0;color:var(--ink);text-wrap:balance}
+.display-xl{font-size:clamp(40px,7vw,72px);font-weight:500;line-height:1;letter-spacing:-0.05em}
+.display-md{font-size:clamp(28px,4vw,40px);font-weight:500;line-height:1.1;letter-spacing:-0.04em}
+.display-sm{font-size:32px;font-weight:500;line-height:1.15;letter-spacing:-0.03em}
+.title-lg{font-size:24px;font-weight:600;line-height:1.3;letter-spacing:-0.3px}
+.title-md{font-size:18px;font-weight:600;line-height:1.4}
+.title-sm{font-size:16px;font-weight:600;line-height:1.4}
+.body-sm{font-size:14px}
+.caption{font-size:13px;font-weight:500;line-height:1.4}
+.eyebrow{font-size:12px;font-weight:600;letter-spacing:1.5px;text-transform:uppercase;color:var(--muted)}
+p{margin:0;max-width:68ch}
+code,.mono{font-family:var(--mono);font-size:.86em}
+a{color:var(--ink)}
+section.band{padding-block:var(--s-section) 0;display:grid;gap:var(--s-lg)}
+.band-head{display:grid;gap:var(--s-sm);max-width:760px}
+.band-head p{color:var(--muted);font-size:18px}
+
+/* doc nav */
+.docnav{position:sticky;top:env(safe-area-inset-top,0px);z-index:5;background:var(--canvas);height:64px;display:flex;align-items:center;gap:var(--s-lg);border-bottom:1px solid var(--hairline);margin-inline:-16px;padding-inline:16px}
+.docnav .inner{max-width:1280px;margin:0 auto;width:100%;display:flex;align-items:center;gap:var(--s-lg);overflow-x:auto}
+.docnav a{font-size:14px;font-weight:500;text-decoration:none;color:var(--body);white-space:nowrap}
+.brand{display:inline-flex;align-items:center;gap:10px;font-weight:600;color:var(--ink);letter-spacing:-0.02em;white-space:nowrap}
+.glyph{width:22px;height:26px;border-radius:4px 4px 3px 3px;background:radial-gradient(circle at 35% 30%,#e9cf8e 0,var(--ochre) 50%,#6f5518 100%);box-shadow:inset 0 -3px 0 rgba(0,0,0,.12);position:relative;flex:none}
+.glyph::before{content:"";position:absolute;left:6px;right:6px;top:-5px;height:6px;border-radius:2px 2px 0 0;background:var(--primary)}
+.docnav .spacer{flex:1}
+
+/* hero */
+.hero{display:grid;grid-template-columns:7fr 5fr;gap:var(--s-xxl);align-items:center;padding-block:var(--s-section) 0}
+.hero p{font-size:18px;color:var(--body-strong);margin-top:var(--s-lg)}
+.hero .meta{display:flex;flex-wrap:wrap;gap:var(--s-xs);margin-top:var(--s-lg)}
+.hero-art{background:var(--surface-soft);border-radius:var(--r-xl);aspect-ratio:5/4;max-width:100%;position:relative;overflow:hidden}
+@media (max-width:900px){.hero{grid-template-columns:1fr}}
+
+/* clay scene (CSS stand-in for commissioned 3D art) */
+.clay{position:absolute;border-radius:50%;box-shadow:inset -10px -14px 22px rgba(0,0,0,.14),inset 8px 10px 18px rgba(255,255,255,.45)}
+.hill1{width:90%;height:60%;left:-12%;bottom:-28%;background:var(--sage)}
+.hill2{width:80%;height:58%;right:-18%;bottom:-30%;background:#c9b48a}
+.lantern{position:absolute;left:50%;top:22%;transform:translateX(-50%);width:34%;aspect-ratio:3/4}
+.lantern .body{position:absolute;inset:14% 6% 0 6%;border-radius:38% 38% 30% 30%;background:radial-gradient(circle at 38% 34%,#f3e2b4 0,#d7b060 30%,var(--ochre) 55%,#6f5518 100%);box-shadow:inset -12px -16px 24px rgba(0,0,0,.18),inset 10px 12px 20px rgba(255,255,255,.5),0 30px 60px -20px rgba(168,130,47,.6)}
+.lantern .cap{position:absolute;left:24%;right:24%;top:2%;height:16%;border-radius:40% 40% 20% 20%;background:radial-gradient(circle at 40% 30%,#4a4a4a,#0a0a0a 70%)}
+.lantern .ring{position:absolute;left:40%;right:40%;top:-9%;height:14%;border:6px solid var(--primary);border-bottom:none;border-radius:50% 50% 0 0}
+.lantern .window{position:absolute;left:30%;right:30%;top:36%;height:34%;border-radius:40%;background:radial-gradient(circle,#f8f3e8 0,#e6cf95 60%,rgba(230,207,149,0) 100%)}
+.pebble{width:14%;aspect-ratio:1;background:var(--teal);right:14%;top:18%}
+.pebble2{width:9%;aspect-ratio:1;background:var(--brick);left:14%;top:30%}
+
+/* components */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:44px;padding:0 20px;border-radius:var(--r-md);font:600 14px/1 var(--sans);border:1px solid transparent;cursor:pointer;white-space:nowrap;text-decoration:none}
+.btn-primary{background:var(--primary);color:var(--on-primary)}
+.btn-secondary{background:var(--canvas);color:var(--ink);border-color:var(--hairline)}
+.btn-on-color{background:#fff;color:var(--ink)}
+.btn-text{background:none;color:var(--ink);padding:0 4px;text-decoration:underline;height:auto}
+.btn-sm{height:36px;padding:0 14px;border-radius:var(--r-sm);font-size:13px}
+.btn:focus-visible,.tab:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.pill{display:inline-flex;align-items:center;gap:6px;border-radius:var(--r-pill);padding:4px 10px;font:500 13px/1.3 var(--sans);background:var(--surface-card);color:var(--body-strong);white-space:nowrap}
+.pill .dot{width:8px;height:8px;border-radius:1px;background:currentColor}
+.st-ready{background:#dde9df;color:var(--success-ink)}
+.st-check{background:#ece0c2;color:#6f5518}
+.st-attn{background:#efdcd6;color:var(--error-ink)}
+.st-paused{background:#dfe2e3;color:var(--slate)}
+.st-warn{background:#eee0c8;color:var(--warning-ink)}
+.st-hosted{background:var(--surface-strong);color:var(--body-strong)}
+.input{height:44px;border:1px solid var(--hairline);border-radius:var(--r-md);background:var(--canvas);padding:0 16px;font:400 16px var(--sans);color:var(--ink);width:100%}
+.input.focused{border-color:var(--ink)}
+.label{font:600 14px/1.4 var(--sans);color:var(--ink)}
+.help{font-size:13px;color:var(--muted)}
+.card{background:var(--canvas);border:1px solid var(--hairline);border-radius:var(--r-lg);padding:var(--s-lg)}
+.card-cream{background:var(--surface-card);border-radius:var(--r-lg);padding:var(--s-lg)}
+.fcard{border-radius:var(--r-xl);padding:var(--s-xl);display:grid;gap:var(--s-sm);align-content:start}
+.f-teal{background:var(--teal);color:#fff}.f-sage{background:var(--sage);color:#fff}
+.f-ochre{background:var(--ochre);color:#fff}.f-brick{background:var(--brick);color:#fff}
+.f-slate{background:var(--slate);color:#fff}.f-cream{background:var(--surface-card);color:var(--ink)}
+.f-teal h3,.f-teal .big,.f-sage h3,.f-sage .big,.f-ochre h3,.f-ochre .big,.f-brick h3,.f-brick .big,.f-slate h3,.f-slate .big{color:#fff}
+.f-teal .soft,.f-sage .soft,.f-ochre .soft,.f-brick .soft,.f-slate .soft{color:rgba(255,255,255,.78)}
+.tabs{display:flex;gap:4px;flex-wrap:wrap}
+.tab{border:0;background:transparent;color:var(--muted);font:500 14px/1 var(--sans);padding:10px 16px;border-radius:var(--r-pill);cursor:pointer}
+.tab[aria-selected="true"]{background:var(--surface-card);color:var(--ink)}
+
+/* brand board */
+.swatches{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:var(--s-sm)}
+.sw{border-radius:var(--r-lg);overflow:hidden;border:1px solid var(--hairline);background:var(--canvas)}
+.sw .chip{height:72px}
+.sw .t{padding:10px 12px;display:grid;gap:2px}
+.sw .t b{font:600 13px var(--sans);color:var(--ink)}
+.sw .t span{font:400 12px var(--mono);color:var(--muted)}
+.board{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:var(--s-md)}
+.typerow{display:grid;grid-template-columns:120px 1fr;gap:var(--s-md);align-items:baseline;padding-block:10px;border-bottom:1px solid var(--hairline)}
+.typerow:last-child{border-bottom:0}
+.typerow .tk{font:400 12px var(--mono);color:var(--muted)}
+.row{display:flex;flex-wrap:wrap;gap:var(--s-sm);align-items:center}
+.stack{display:grid;gap:var(--s-sm)}
+.radii{display:flex;gap:var(--s-sm);flex-wrap:wrap}
+.radii div{width:64px;height:64px;background:var(--surface-card);border:1px solid var(--surface-strong);display:grid;place-items:center;font:400 11px var(--mono);color:var(--muted)}
+
+/* sitemap */
+.map-wrap{overflow-x:auto;background:var(--surface-soft);border-radius:var(--r-xl);padding:var(--s-xl)}
+.map-wrap svg{display:block;min-width:960px;width:100%;height:auto}
+.flow{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--s-sm);counter-reset:f}
+.flow .step{background:var(--canvas);border:1px solid var(--hairline);border-radius:var(--r-lg);padding:var(--s-md) var(--s-lg);display:grid;gap:6px;counter-increment:f}
+.flow .step .n::before{content:"Step " counter(f);font:600 12px var(--sans);letter-spacing:1.5px;text-transform:uppercase;color:var(--muted)}
+@media (max-width:900px){.flow{grid-template-columns:1fr 1fr}}
+@media (max-width:520px){.flow{grid-template-columns:1fr}}
+
+/* screen viewer */
+.viewer{display:grid;gap:var(--s-md)}
+.frame{border:1px solid var(--surface-strong);border-radius:var(--r-xl);background:var(--surface-soft);padding:12px;overflow-x:auto}
+.frame .chrome{display:flex;align-items:center;gap:8px;padding:4px 8px 12px;min-width:1120px}
+.frame .chrome i{width:10px;height:10px;border-radius:2px;background:var(--surface-strong);display:block}
+.frame .chrome .url{margin-left:12px;flex:1;max-width:520px;height:28px;border-radius:var(--r-sm);background:var(--canvas);border:1px solid var(--hairline);font:400 12px/28px var(--mono);color:var(--muted);padding:0 10px}
+.screen{min-width:1120px;background:var(--canvas);border-radius:var(--r-lg);overflow:hidden;border:1px solid var(--hairline)}
+.screen[hidden]{display:none!important}
+.appnav{height:64px;display:flex;align-items:center;gap:var(--s-xl);padding:0 var(--s-xl);border-bottom:1px solid var(--hairline)}
+.appnav nav{display:flex;gap:var(--s-lg)}
+.appnav nav a{font:500 14px var(--sans);color:var(--muted);text-decoration:none}
+.appnav nav a.on{color:var(--ink)}
+.appnav .grow{flex:1}
+.avatar{width:32px;height:32px;border-radius:var(--r-md);background:var(--surface-strong);display:grid;place-items:center;font:600 12px var(--sans);color:var(--ink)}
+.page{padding:var(--s-xxl) var(--s-xl);display:grid;gap:var(--s-xl)}
+.grid5{display:grid;grid-template-columns:repeat(5,1fr);gap:var(--s-md)}
+.big{font-size:40px;font-weight:500;letter-spacing:-0.04em;line-height:1;color:var(--ink);font-variant-numeric:tabular-nums}
+.meter{height:8px;border-radius:var(--r-pill);background:rgba(10,10,10,.12);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--ink);border-radius:inherit}
+.fcard:not(.f-cream) .meter{background:rgba(255,255,255,.22)}.fcard:not(.f-cream) .meter i{background:#fff}
+table.t{width:100%;border-collapse:collapse;font-size:14px}
+table.t th{font:600 12px var(--sans);letter-spacing:1.5px;text-transform:uppercase;color:var(--muted);text-align:left;padding:10px 12px;border-bottom:1px solid var(--hairline)}
+table.t td{padding:14px 12px;border-bottom:1px solid var(--hairline);vertical-align:middle;color:var(--body-strong)}
+table.t tr:last-child td{border-bottom:0}
+.num{font-variant-numeric:tabular-nums}
+.split{display:grid;grid-template-columns:2fr 1fr;gap:var(--s-lg);align-items:start}
+.events{display:grid;gap:14px;font-size:14px}
+.events div{display:grid;grid-template-columns:auto 1fr;gap:10px}
+.events time{font:400 12px var(--mono);color:var(--muted);padding-top:2px}
+
+/* wizard */
+.stepper{display:flex;gap:var(--s-xs);flex-wrap:wrap}
+.stepper span{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:var(--r-pill);font:500 14px var(--sans);color:var(--muted)}
+.stepper span b{width:22px;height:22px;border-radius:var(--r-sm);display:grid;place-items:center;font:600 12px var(--sans);background:var(--surface-strong);color:var(--ink)}
+.stepper span.on{background:var(--surface-card);color:var(--ink)}
+.stepper span.on b{background:var(--primary);color:#fff}
+.stepper span.done b{background:var(--success);color:#fff}
+.wz{display:grid;grid-template-columns:1fr 1.1fr;gap:var(--s-xl);align-items:start}
+.field{display:grid;gap:8px}
+.parsed{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--body)}
+.seg{display:inline-flex;background:var(--surface-card);border-radius:var(--r-pill);padding:4px}
+.seg span{padding:8px 14px;border-radius:var(--r-pill);font:500 13px var(--sans);color:var(--muted)}
+.seg span.on{background:var(--canvas);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.checks{display:grid;gap:0}
+.chk{display:grid;grid-template-columns:28px 1fr auto;gap:var(--s-sm);padding:14px 0;border-bottom:1px solid var(--hairline);align-items:start}
+.chk:last-child{border-bottom:0}
+.ico{width:24px;height:24px;border-radius:var(--r-sm);display:grid;place-items:center;font:600 13px var(--sans);color:#fff}
+.ico.ok{background:var(--success)}.ico.warn{background:var(--warning)}.ico.bad{background:var(--error)}.ico.info{background:var(--muted-soft)}
+.chk h4{font:600 15px/1.4 var(--sans)}
+.chk p{font-size:14px;color:var(--muted)}
+.fix{margin-top:8px;background:var(--surface-card);border-radius:var(--r-md);padding:10px 14px;font-size:14px;color:var(--body-strong)}
+.fix b{font-weight:600}
+.wf{border:1px solid var(--hairline);border-radius:var(--r-lg);overflow:hidden}
+.wf + .wf{margin-top:var(--s-sm)}
+.wf header{display:flex;align-items:center;gap:var(--s-sm);padding:12px 16px;background:var(--surface-soft);border-bottom:1px solid var(--hairline)}
+.wf header .mono{color:var(--ink);font-weight:500}
+.job{display:grid;grid-template-columns:28px 1fr auto;gap:var(--s-sm);padding:14px 16px;align-items:start;border-bottom:1px solid var(--hairline)}
+.job:last-child{border-bottom:0}
+.job input{width:18px;height:18px;margin-top:3px;accent-color:#0a0a0a}
+.job .jn{font:600 15px var(--sans);color:var(--ink)}
+.job .jd{font-size:13px;color:var(--muted)}
+.job.disabled .jn{color:var(--muted)}
+.sumbar{position:sticky;bottom:0;display:flex;align-items:center;gap:var(--s-lg);background:var(--teal);color:#fff;border-radius:var(--r-lg);padding:14px 20px;font-size:14px}
+.sumbar b{font-weight:600}
+.sumbar .grow{flex:1}
+pre.yaml{margin:0;background:var(--surface-card);border-radius:var(--r-lg);padding:var(--s-lg);font:400 13px/1.6 var(--mono);color:var(--body-strong);overflow-x:auto}
+.kv{display:grid;grid-template-columns:200px 1fr;gap:10px 16px;font-size:14px}
+.kv dt{color:var(--muted)}.kv dd{margin:0;color:var(--ink);font-weight:500}
+
+/* GitHub-styled guide (follows GitHub's settings UI conventions, per request) */
+.gh{--gh-bg:#ffffff;--gh-fg:#1f2328;--gh-muted:#59636e;--gh-border:#d1d9e0;--gh-subtle:#f6f8fa;--gh-green:#1f883d;--gh-blue:#0969da;--gh-attn:#fff8c5;
+  font:400 14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;color:var(--gh-fg);background:var(--gh-bg);border:1px solid var(--gh-border);border-radius:6px;overflow:hidden}
+.gh .gh-head{background:var(--gh-subtle);border-bottom:1px solid var(--gh-border);padding:12px 16px;display:flex;align-items:center;gap:8px}
+.gh .gh-head b{font-weight:600}
+.gh .gh-body{padding:16px;display:grid;gap:14px}
+.gh .crumbs{font-size:13px;color:var(--gh-muted)}
+.gh .crumbs b{color:var(--gh-fg);font-weight:600}
+.gh ol{margin:0;padding-left:20px;display:grid;gap:12px}
+.gh li::marker{font-weight:600}
+.gh .gbtn{display:inline-block;padding:3px 12px;border-radius:6px;font-weight:500;font-size:13px;line-height:20px;border:1px solid rgba(31,35,40,.15)}
+.gh .gbtn.green{background:var(--gh-green);color:#fff}
+.gh .gbtn.plain{background:var(--gh-subtle);color:var(--gh-fg)}
+.gh .gbox{border:1px solid var(--gh-border);border-radius:6px;margin-top:6px}
+.gh .grow2{display:flex;justify-content:space-between;gap:12px;padding:7px 12px;border-top:1px solid var(--gh-border);font-size:13px}
+.gh .grow2:first-child{border-top:0}
+.gh .sel{border:1px solid var(--gh-border);border-radius:6px;padding:1px 8px;background:var(--gh-subtle);font-size:12px;white-space:nowrap}
+.gh .sel.set{background:#dafbe1;border-color:#aceebb;color:#116329}
+.gh .gfield{border:1px solid var(--gh-border);border-radius:6px;padding:4px 10px;font-size:13px;background:#fff;display:inline-block;min-width:180px}
+.gh a{color:var(--gh-blue);text-decoration:none}
+.gh .note{background:var(--gh-attn);border:1px solid #d4a72c66;border-radius:6px;padding:8px 12px;font-size:13px}
+.gh .radio{display:flex;gap:8px;align-items:center;font-size:13px}
+.gh .radio i{width:14px;height:14px;border-radius:50%;border:1px solid #8c959f;display:inline-block}
+.gh .radio i.on{border:4px solid var(--gh-blue)}
+
+/* notes */
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:var(--s-md)}
+.cols .fcard p{max-width:none}
+ul.clean{margin:0;padding-left:18px;display:grid;gap:6px}
+.qs{display:grid;gap:var(--s-sm)}
+.q{display:grid;grid-template-columns:auto 1fr;gap:var(--s-md);align-items:start;background:var(--canvas);border:1px solid var(--hairline);border-radius:var(--r-lg);padding:var(--s-lg)}
+.q .qn{font:600 12px var(--sans);letter-spacing:1.5px;color:var(--muted);text-transform:uppercase;padding-top:3px}
+.q p{font-size:15px}
+.q .rec{font-size:14px;color:var(--muted);margin-top:6px}
+footer.foot{margin-top:var(--s-section);background:var(--surface-soft);border-radius:var(--r-xl);padding:var(--s-xxl) var(--s-xl);display:grid;gap:var(--s-sm);color:var(--body)}
+.changelog{display:grid;gap:8px;font-size:14px}
+.changelog div{display:grid;grid-template-columns:48px 1fr;gap:12px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+
+<div class="docnav"><div class="inner">
+  <span class="brand"><span class="glyph" aria-hidden="true"></span>Lantern Console</span>
+  <a href="#brand">Brand</a><a href="#architecture">Page map</a><a href="#screens">Screens</a><a href="#how">How it works</a><a href="#decide">Decisions</a>
+  <span class="spacer"></span><span class="pill st-check">Design v4 · approved to build</span>
+</div></div>
+
+<div class="wrap">
+
+<section class="hero">
+  <div>
+    <span class="eyebrow">Lantern Console · UI proposal</span>
+    <h1 class="display-xl" style="margin-top:16px">Add a repo, check the token, pick the jobs.</h1>
+    <p>A web console for Lantern. Paste a repository link and an access token. Lantern verifies the token and reads every workflow. You choose which CI jobs run on this host, and everything is saved. The layout follows <code>design.md</code>; only the token guide uses GitHub's own look, so it matches what you see while creating the token.</p>
+    <div class="meta">
+      <span class="pill">6 screens</span><span class="pill">4-step onboarding</span><span class="pill">Real data from Billy, notetaker, lighthouseOS</span>
+    </div>
+  </div>
+  <div class="hero-art" aria-hidden="true">
+    <div class="clay hill1"></div><div class="clay hill2"></div>
+    <div class="clay pebble"></div><div class="clay pebble2"></div>
+    <div class="lantern"><div class="ring"></div><div class="cap"></div><div class="body"></div><div class="window"></div></div>
+  </div>
+</section>
+
+<!-- BRAND -->
+<section class="band" id="brand">
+  <div class="band-head">
+    <span class="eyebrow">01 · Brand system</span>
+    <h2 class="display-md">design.md, applied to an operations console</h2>
+    <p>Cream canvas, ink type and near-black buttons carry over. v2 tightens every corner to 2–8px and replaces the bright card colours with four muted ones: teal, sage, ochre and slate, plus brick reserved for things that need you. Status uses the semantic colours, never the brand ones.</p>
+  </div>
+
+  <div class="swatches">
+    <div class="sw"><div class="chip" style="background:var(--canvas)"></div><div class="t"><b>canvas</b><span>#f8f3e8 · page floor</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--surface-card)"></div><div class="t"><b>surface-card</b><span>#ebe4d4 · cream cards</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--primary)"></div><div class="t"><b>primary</b><span>#0a0a0a · CTAs, ink</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--teal)"></div><div class="t"><b>teal</b><span>#1f3634 · running jobs</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--sage)"></div><div class="t"><b>sage</b><span>#5d7a6e · waiting</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--ochre)"></div><div class="t"><b>ochre</b><span>#a8822f · memory, lantern</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--slate)"></div><div class="t"><b>slate</b><span>#3d4448 · disk</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--brick)"></div><div class="t"><b>brick</b><span>#8e4a3c · needs you</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--success)"></div><div class="t"><b>success</b><span>#2f7d52 · Ready, passed</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--warning)"></div><div class="t"><b>warning</b><span>#a8701c · works, but…</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--error)"></div><div class="t"><b>error</b><span>#a63d3d · blocked</span></div></div>
+    <div class="sw"><div class="chip" style="background:var(--hairline)"></div><div class="t"><b>hairline</b><span>#dcd5c6 · borders</span></div></div>
+  </div>
+
+  <div class="board">
+    <div class="card">
+      <span class="eyebrow">Type · Inter 500 stands in for Plain Black</span>
+      <div style="margin-top:12px">
+        <div class="typerow"><span class="tk">display-md 40</span><span class="display-md">Billy is ready</span></div>
+        <div class="typerow"><span class="tk">title-lg 24</span><span class="title-lg">Choose CI jobs</span></div>
+        <div class="typerow"><span class="tk">title-md 18</span><span class="title-md">v2-verify.yml</span></div>
+        <div class="typerow"><span class="tk">body-md 16</span><span>Lantern reads your workflows and never changes them.</span></div>
+        <div class="typerow"><span class="tk">caption 13</span><span class="caption">Runs on Lantern</span></div>
+        <div class="typerow"><span class="tk">mono 13</span><span class="mono">runs-on: [self-hosted, lighthouse-ci]</span></div>
+      </div>
+    </div>
+    <div class="card stack">
+      <span class="eyebrow">Components</span>
+      <div class="row"><button class="btn btn-primary">Verify access</button><button class="btn btn-secondary">Save without starting</button><button class="btn btn-text">Cancel</button></div>
+      <div class="field"><label class="label" for="demo-in">Repository link</label><input id="demo-in" class="input focused" value="https://github.com/FastCodeAI/Billy" readonly></div>
+      <div class="row">
+        <span class="pill st-ready"><span class="dot"></span>Ready</span>
+        <span class="pill st-check"><span class="dot"></span>Checking</span>
+        <span class="pill st-attn"><span class="dot"></span>Needs attention</span>
+        <span class="pill st-warn"><span class="dot"></span>Degraded</span>
+        <span class="pill st-paused"><span class="dot"></span>Paused</span>
+        <span class="pill st-hosted">GitHub-hosted</span>
+      </div>
+      <div class="radii"><div style="border-radius:2px">2 xs</div><div style="border-radius:3px">3 sm</div><div style="border-radius:5px">5 md</div><div style="border-radius:6px">6 lg</div><div style="border-radius:8px">8 xl</div></div>
+    </div>
+  </div>
+  <p class="help">The 3D claymation illustrations are commissioned assets and aren't in <code>design.md</code>. The lantern scene above is a CSS stand-in that marks where one would go. In the product it appears only on sign-in and empty states, never on working screens.</p>
+</section>
+
+<!-- ARCHITECTURE -->
+<section class="band" id="architecture">
+  <div class="band-head">
+    <span class="eyebrow">02 · Page map</span>
+    <h2 class="display-md">Five places to go, one guided flow</h2>
+    <p>The console is served by <code>lanternd</code> on the same host and uses the same control API as <code>lanternctl</code>, so anything done in one shows up in the other.</p>
+  </div>
+  <div class="map-wrap">
+    <svg viewBox="0 0 1200 430" role="img" aria-label="Page map of the Lantern console">
+      <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#6a6a6a"/></marker></defs>
+      <g font-family="Inter,sans-serif">
+        <rect x="20" y="170" width="150" height="70" rx="6" fill="#ffffff" stroke="#dcd5c6"/>
+        <text x="95" y="200" text-anchor="middle" font-size="15" font-weight="600" fill="#0a0a0a">Sign in</text>
+        <text x="95" y="222" text-anchor="middle" font-size="12" fill="#6a6a6a">one-time link</text>
+        <line x1="170" y1="205" x2="222" y2="205" stroke="#6a6a6a" marker-end="url(#a)"/>
+
+        <rect x="225" y="160" width="180" height="90" rx="8" fill="#1f3634"/>
+        <text x="315" y="198" text-anchor="middle" font-size="17" font-weight="600" fill="#ffffff">Overview</text>
+        <text x="315" y="222" text-anchor="middle" font-size="12" fill="#c4d1cf">capacity + repositories</text>
+
+        <line x1="405" y1="190" x2="470" y2="70" stroke="#6a6a6a" marker-end="url(#a)"/>
+        <line x1="405" y1="205" x2="470" y2="205" stroke="#6a6a6a" marker-end="url(#a)"/>
+        <line x1="405" y1="220" x2="470" y2="330" stroke="#6a6a6a" marker-end="url(#a)"/>
+        <line x1="405" y1="235" x2="470" y2="395" stroke="#6a6a6a" marker-end="url(#a)"/>
+
+        <rect x="472" y="35" width="200" height="70" rx="6" fill="#0a0a0a"/>
+        <text x="572" y="66" text-anchor="middle" font-size="15" font-weight="600" fill="#ffffff">Add repository</text>
+        <text x="572" y="88" text-anchor="middle" font-size="12" fill="#cfcac0">/repos/new</text>
+        <line x1="672" y1="70" x2="700" y2="70" stroke="#6a6a6a" marker-end="url(#a)"/>
+        <g font-size="13" fill="#0a0a0a">
+          <rect x="702" y="18" width="115" height="46" rx="5" fill="#ffffff" stroke="#dcd5c6"/><text x="759" y="46" text-anchor="middle">1 Link + token</text>
+          <rect x="827" y="18" width="115" height="46" rx="5" fill="#ffffff" stroke="#dcd5c6"/><text x="884" y="46" text-anchor="middle">2 Verify access</text>
+          <rect x="952" y="18" width="115" height="46" rx="5" fill="#ffffff" stroke="#dcd5c6"/><text x="1009" y="46" text-anchor="middle">3 Choose jobs</text>
+          <rect x="1077" y="18" width="105" height="46" rx="5" fill="#ffffff" stroke="#dcd5c6"/><text x="1129" y="46" text-anchor="middle">4 Review</text>
+        </g>
+        <line x1="817" y1="41" x2="825" y2="41" stroke="#6a6a6a" marker-end="url(#a)"/>
+        <line x1="942" y1="41" x2="950" y2="41" stroke="#6a6a6a" marker-end="url(#a)"/>
+        <line x1="1067" y1="41" x2="1075" y2="41" stroke="#6a6a6a" marker-end="url(#a)"/>
+        <text x="702" y="88" font-size="12" fill="#6a6a6a">GitHub-style token guide lives beside step 1</text>
+        <path d="M1129 64 C1129 150, 800 150, 780 175" fill="none" stroke="#6a6a6a" stroke-dasharray="4 4" marker-end="url(#a)"/>
+        <text x="1000" y="150" font-size="12" fill="#6a6a6a">Save → repository page</text>
+
+        <rect x="472" y="170" width="200" height="70" rx="6" fill="#5d7a6e"/>
+        <text x="572" y="200" text-anchor="middle" font-size="15" font-weight="600" fill="#ffffff">Repositories</text>
+        <text x="572" y="222" text-anchor="middle" font-size="12" fill="#e2e9e5">/repos</text>
+        <line x1="672" y1="205" x2="722" y2="205" stroke="#6a6a6a" marker-end="url(#a)"/>
+        <rect x="725" y="170" width="200" height="70" rx="6" fill="#a8822f"/>
+        <text x="825" y="200" text-anchor="middle" font-size="15" font-weight="600" fill="#ffffff">Repository</text>
+        <text x="825" y="222" text-anchor="middle" font-size="12" fill="#f1e6cc">/repos/billy</text>
+        <line x1="925" y1="205" x2="960" y2="205" stroke="#6a6a6a" marker-end="url(#a)"/>
+        <g font-size="13" fill="#0a0a0a">
+          <rect x="962" y="168" width="100" height="34" rx="4" fill="#ebe4d4"/><text x="1012" y="190" text-anchor="middle">Runs</text>
+          <rect x="1072" y="168" width="110" height="34" rx="4" fill="#ebe4d4"/><text x="1127" y="190" text-anchor="middle">CI jobs</text>
+          <rect x="962" y="210" width="100" height="34" rx="4" fill="#ebe4d4"/><text x="1012" y="232" text-anchor="middle">Checks</text>
+          <rect x="1072" y="210" width="110" height="34" rx="4" fill="#ebe4d4"/><text x="1127" y="232" text-anchor="middle">Settings</text>
+        </g>
+
+        <rect x="472" y="295" width="200" height="70" rx="6" fill="#3d4448"/>
+        <text x="572" y="325" text-anchor="middle" font-size="15" font-weight="600" fill="#ffffff">Runners</text>
+        <text x="572" y="347" text-anchor="middle" font-size="12" fill="#d5d9db">live containers, all repos</text>
+
+        <rect x="472" y="375" width="200" height="50" rx="6" fill="#ebe4d4"/>
+        <text x="572" y="405" text-anchor="middle" font-size="15" font-weight="600" fill="#0a0a0a">Settings</text>
+        <text x="700" y="397" font-size="12" fill="#6a6a6a">Access tokens · Host capacity · Resource profiles · Alerts · Console users</text>
+      </g>
+    </svg>
+  </div>
+  <div class="flow">
+    <div class="step"><span class="n"></span><h3 class="title-sm">Link and token</h3><p class="body-sm">Paste <code>github.com/owner/repo</code> and a token. The guide beside the form shows exactly what to click in GitHub.</p></div>
+    <div class="step"><span class="n"></span><h3 class="title-sm">Verify access</h3><p class="body-sm">Each permission is probed separately. Missing ones say which box to tick in GitHub.</p></div>
+    <div class="step"><span class="n"></span><h3 class="title-sm">Choose CI jobs</h3><p class="body-sm">Every workflow and job is listed with where it runs today. You tick the ones Lantern should run.</p></div>
+    <div class="step"><span class="n"></span><h3 class="title-sm">Review and save</h3><p class="body-sm">The whole setup is saved as one Repository record. Lantern starts listening and waits for the first job.</p></div>
+  </div>
+</section>
+
+<!-- SCREENS -->
+<section class="band" id="screens">
+  <div class="band-head">
+    <span class="eyebrow">03 · Screens</span>
+    <h2 class="display-md">What each page looks like</h2>
+    <p>Desktop layouts at 1280px, filled with your real repositories and jobs. On a phone each frame scrolls sideways.</p>
+  </div>
+  <div class="viewer">
+    <div class="tabs" role="tablist" aria-label="Screens">
+      <button class="tab" role="tab" id="t-signin" aria-controls="s-signin" aria-selected="false">Sign in</button>
+      <button class="tab" role="tab" id="t-overview" aria-controls="s-overview" aria-selected="true">Overview</button>
+      <button class="tab" role="tab" id="t-link" aria-controls="s-link" aria-selected="false">1 · Link + token</button>
+      <button class="tab" role="tab" id="t-verify" aria-controls="s-verify" aria-selected="false">2 · Verify access</button>
+      <button class="tab" role="tab" id="t-jobs" aria-controls="s-jobs" aria-selected="false">3 · Choose jobs</button>
+      <button class="tab" role="tab" id="t-review" aria-controls="s-review" aria-selected="false">4 · Review</button>
+      <button class="tab" role="tab" id="t-repo" aria-controls="s-repo" aria-selected="false">Repository page</button>
+    </div>
+
+    <div class="frame">
+      <div class="chrome"><i></i><i></i><i></i><span class="url" id="urlbar">localhost:9480/</span></div>
+
+      <!-- SIGN IN -->
+      <div class="screen" id="s-signin" role="tabpanel" aria-labelledby="t-signin" data-url="localhost:9480/sign-in" hidden>
+        <div class="page" style="min-height:560px;grid-template-columns:1fr 1fr;align-items:center;gap:64px;padding:64px">
+          <div class="stack" style="gap:24px">
+            <span class="brand"><span class="glyph"></span>Lantern</span>
+            <h1 class="display-md">Sign in to Lantern on fastcode-nuc</h1>
+            <div class="field"><label class="label" for="f-key">API key</label><input id="f-key" class="input focused" value="lk_••••••••••••••••••••••••" readonly>
+              <span class="help">Print it on the server with <code>lanternctl ui key</code>. Only members of the <code>lantern</code> group can read it.</span></div>
+            <label class="row body-sm" style="gap:8px"><input type="checkbox" checked> Keep me signed in on this browser for 7 days</label>
+            <div class="row"><button class="btn btn-primary">Sign in</button></div>
+            <p class="help">Lost access for everyone? <code>lanternctl ui key --rotate</code> issues a new key and signs out every browser.</p>
+          </div>
+          <div class="hero-art" aria-hidden="true" style="aspect-ratio:1">
+            <div class="clay hill1"></div><div class="clay hill2"></div><div class="clay pebble"></div>
+            <div class="lantern"><div class="ring"></div><div class="cap"></div><div class="body"></div><div class="window"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- OVERVIEW -->
+      <div class="screen" id="s-overview" role="tabpanel" aria-labelledby="t-overview" data-url="localhost:9480/">
+        <div class="appnav"><span class="brand"><span class="glyph"></span>Lantern</span><nav><a class="on">Overview</a><a>Repositories</a><a>Runners</a><a>Settings</a></nav><span class="grow"></span><button class="btn btn-primary btn-sm">Add repository</button><span class="avatar">BK</span></div>
+        <div class="page">
+          <div style="display:flex;align-items:end;justify-content:space-between;gap:24px">
+            <div><span class="eyebrow">fastcode-nuc · 16 cores · 30 GiB</span><h1 class="display-md" style="margin-top:8px">4 jobs running, 1 waiting for memory</h1></div>
+            <span class="pill st-ready"><span class="dot"></span>All systems normal</span>
+          </div>
+          <div class="grid5">
+            <div class="fcard f-teal"><span class="caption soft">Running now</span><span class="big">4</span><span class="body-sm soft">across 2 repositories</span></div>
+            <div class="fcard f-sage"><span class="caption soft">Waiting</span><span class="big">1</span><span class="body-sm soft">for memory · about 3 min</span></div>
+            <div class="fcard f-ochre"><span class="caption soft">Memory reserved</span><span class="big num">5.1<span style="font-size:18px"> / 6.6 GiB</span></span><div class="meter"><i style="width:77%"></i></div></div>
+            <div class="fcard f-slate"><span class="caption soft">CI disk</span><span class="big num">38%</span><div class="meter"><i style="width:38%"></i></div><span class="body-sm soft">of 180 GiB · evicts at 70%</span></div>
+            <div class="fcard f-cream"><span class="caption">Host pressure</span><span class="big num">12%</span><span class="body-sm">IO · CPU 3% · memory 0%</span></div>
+          </div>
+          <div class="split">
+            <div class="card" style="padding:8px 8px 0">
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 12px 4px"><h2 class="title-md">Repositories</h2><button class="btn btn-secondary btn-sm">View all</button></div>
+              <table class="t">
+                <thead><tr><th>Repository</th><th>Status</th><th>Jobs on Lantern</th><th>Running</th><th>Last job</th><th>Token</th></tr></thead>
+                <tbody>
+                  <tr><td><b>lighthouse-notetaker</b><br><span class="help">stencilman/lighthouse-notetaker</span></td><td><span class="pill st-ready"><span class="dot"></span>Ready</span></td><td class="num">24 of 26</td><td class="num">3</td><td>2 min ago · passed</td><td>expires in 81 days</td></tr>
+                  <tr><td><b>Billy</b><br><span class="help">FastCodeAI/Billy</span></td><td><span class="pill st-attn"><span class="dot"></span>Needs attention</span></td><td class="num">2 of 6</td><td class="num">1</td><td>9 min ago · failed</td><td>expires in 6 days</td></tr>
+                  <tr><td><b>lighthouseOS</b><br><span class="help">stencilman/lighthouseOS</span></td><td><span class="pill st-check"><span class="dot"></span>Checking</span></td><td class="num">4 of 7</td><td class="num">0</td><td>never</td><td>GitHub App</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="card stack">
+              <h2 class="title-md">Needs you</h2>
+              <div class="fcard f-brick" style="padding:20px;border-radius:var(--r-lg)"><h3 class="title-sm">Billy's token expires in 6 days</h3><p class="body-sm">Create a new one and paste it in Settings › Access tokens.</p><button class="btn btn-on-color btn-sm" style="justify-self:start">Replace token</button></div>
+              <h2 class="title-sm" style="margin-top:8px">Recent activity</h2>
+              <div class="events">
+                <div><time>09:41</time><span>notetaker · <b>Tests</b> passed on lnt-notetaker-7c1e</span></div>
+                <div><time>09:38</time><span>Billy · <b>verify</b> waiting: memory budget</span></div>
+                <div><time>09:30</time><span>lighthouseOS · checks started</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- STEP 1 -->
+      <div class="screen" id="s-link" role="tabpanel" aria-labelledby="t-link" data-url="localhost:9480/repos/new" hidden>
+        <div class="appnav"><span class="brand"><span class="glyph"></span>Lantern</span><nav><a>Overview</a><a class="on">Repositories</a><a>Runners</a><a>Settings</a></nav><span class="grow"></span><span class="avatar">BK</span></div>
+        <div class="page">
+          <div class="stack" style="gap:16px"><h1 class="display-md">Add a repository</h1>
+            <div class="stepper"><span class="on"><b>1</b>Link and token</span><span><b>2</b>Verify access</span><span><b>3</b>Choose CI jobs</span><span><b>4</b>Review</span></div></div>
+          <div class="wz">
+            <div class="stack" style="gap:24px">
+              <div class="field"><label class="label" for="f-url">Repository link</label><input id="f-url" class="input focused" value="https://github.com/FastCodeAI/Billy" readonly>
+                <span class="parsed"><span class="pill">FastCodeAI / Billy</span>Owner and name read from the link. Any GitHub URL for the repo works.</span></div>
+              <div class="field"><span class="label">How Lantern signs in to GitHub</span>
+                <div class="seg" role="radiogroup"><span class="on">Access token</span><span>GitHub App</span><span>Saved token</span></div>
+                <span class="help">A GitHub App suits organisations with many repos. An access token is quickest for one repo.</span></div>
+              <div class="field"><label class="label" for="f-tok">Access token</label><input id="f-tok" class="input" value="github_pat_11ABCD••••••••••••••••••••••••••" readonly>
+                <span class="help">Stored encrypted on this host. It is never shown again, not even to you.</span></div>
+              <div class="field"><label class="label" for="f-name">Name in Lantern</label><input id="f-name" class="input" value="billy" readonly><span class="help">Lowercase letters, numbers and dashes. Used in runner names like <code>lnt-billy-3fa2c1d0</code>.</span></div>
+              <div class="row"><button class="btn btn-primary">Verify access</button><button class="btn btn-text">Cancel</button></div>
+            </div>
+
+            <aside class="gh" aria-label="How to create a GitHub token">
+              <div class="gh-head"><b>Create a fine-grained token on GitHub</b><span style="margin-left:auto;font-size:12px;color:#59636e">about 2 minutes</span></div>
+              <div class="gh-body">
+                <div class="crumbs">Settings / Developer settings / Personal access tokens / <b>Fine-grained tokens</b></div>
+                <ol>
+                  <li>Open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com/settings/personal-access-tokens/new</a>, or click your avatar › <b>Settings</b> › <b>Developer settings</b> › <b>Fine-grained tokens</b> › <span class="gbtn green">Generate new token</span></li>
+                  <li><b>Token name</b> <span class="gfield">lantern-billy</span><br><b>Expiration</b> <span class="gfield" style="min-width:0">90 days</span> <span style="color:#59636e;font-size:12px">Lantern warns 7 days before.</span></li>
+                  <li><b>Resource owner</b> <span class="gfield" style="min-width:0">FastCodeAI</span> — the account that owns the repo, not you.</li>
+                  <li><b>Repository access</b>
+                    <div class="radio" style="margin-top:6px"><i></i>All repositories</div>
+                    <div class="radio"><i class="on"></i><b>Only select repositories</b> → <span class="gfield" style="min-width:0">FastCodeAI/Billy</span></div></li>
+                  <li><b>Permissions</b> › Repository permissions. Set exactly these:
+                    <div class="gbox">
+                      <div class="grow2"><span><b>Actions</b><br><span style="color:#59636e">read workflow runs</span></span><span class="sel set">Read-only</span></div>
+                      <div class="grow2"><span><b>Administration</b><br><span style="color:#59636e">register runners for this repo</span></span><span class="sel set">Read and write</span></div>
+                      <div class="grow2"><span><b>Contents</b><br><span style="color:#59636e">read <code>.github/workflows</code></span></span><span class="sel set">Read-only</span></div>
+                      <div class="grow2"><span><b>Metadata</b></span><span class="sel">Read-only · mandatory</span></div>
+                      <div class="grow2"><span><b>Variables</b><br><span style="color:#59636e">switch jobs from GitHub-hosted (optional)</span></span><span class="sel set">Read and write</span></div>
+                    </div></li>
+                  <li><span class="gbtn green">Generate token</span> then copy it (<span class="gbtn plain">Copy</span>). GitHub shows it only once.</li>
+                </ol>
+                <div class="note"><b>Organisation repos:</b> if FastCodeAI requires approval for fine-grained tokens, an owner approves it under <b>Organization settings › Personal access tokens › Pending requests</b>. Until then, Lantern reports "repository not found".</div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </div>
+
+      <!-- STEP 2 -->
+      <div class="screen" id="s-verify" role="tabpanel" aria-labelledby="t-verify" data-url="localhost:9480/repos/new?step=verify" hidden>
+        <div class="appnav"><span class="brand"><span class="glyph"></span>Lantern</span><nav><a>Overview</a><a class="on">Repositories</a><a>Runners</a><a>Settings</a></nav><span class="grow"></span><span class="avatar">BK</span></div>
+        <div class="page">
+          <div class="stack" style="gap:16px"><h1 class="display-md">Verify access to FastCodeAI/Billy</h1>
+            <div class="stepper"><span class="done"><b>✓</b>Link and token</span><span class="on"><b>2</b>Verify access</span><span><b>3</b>Choose CI jobs</span><span><b>4</b>Review</span></div></div>
+          <div class="split">
+            <div class="card">
+              <div class="checks">
+                <div class="chk"><span class="ico ok">✓</span><div><h4>Token accepted</h4><p>Fine-grained token, expires 26 Dec 2026 (90 days).</p></div><span class="pill st-ready">Passed</span></div>
+                <div class="chk"><span class="ico ok">✓</span><div><h4>Repository reachable</h4><p>FastCodeAI/Billy · private · default branch main.</p></div><span class="pill st-ready">Passed</span></div>
+                <div class="chk"><span class="ico ok">✓</span><div><h4>Administration · read and write</h4><p>Lantern can register and remove its runners.</p></div><span class="pill st-ready">Passed</span></div>
+                <div class="chk"><span class="ico ok">✓</span><div><h4>Actions · read</h4><p>Can see workflow runs and jobs.</p></div><span class="pill st-ready">Passed</span></div>
+                <div class="chk"><span class="ico ok">✓</span><div><h4>Contents · read</h4><p>Read 6 workflow files from <code>.github/workflows</code>.</p></div><span class="pill st-ready">Passed</span></div>
+                <div class="chk"><span class="ico warn">!</span><div><h4>Variables · read and write</h4><p>Missing. Only needed to move GitHub-hosted jobs onto Lantern.</p>
+                  <div class="fix"><b>Fix:</b> on GitHub, edit the token › Repository permissions › <b>Variables</b> › Read and write. Or continue without it.</div></div><span class="pill st-warn">Optional</span></div>
+                <div class="chk"><span class="ico ok">✓</span><div><h4>Actions enabled, self-hosted runners allowed</h4><p>Organisation policy permits repository-level runners.</p></div><span class="pill st-ready">Passed</span></div>
+                <div class="chk"><span class="ico ok">✓</span><div><h4>Pull requests from forks need approval</h4><p>Outside contributors can't run code on this host without a maintainer's approval.</p></div><span class="pill st-ready">Passed</span></div>
+              </div>
+            </div>
+            <div class="stack">
+              <div class="fcard f-teal"><h3 class="title-md">Access is good</h3><p class="body-sm" class="soft">7 of 8 checks passed. The warning doesn't block anything.</p><button class="btn btn-on-color" style="justify-self:start">Continue to CI jobs</button></div>
+              <div class="card-cream stack"><h3 class="title-sm">Re-check after fixing on GitHub</h3><p class="body-sm">Edits to the token apply immediately; you don't need a new one.</p><button class="btn btn-secondary btn-sm" style="justify-self:start">Run checks again</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- STEP 3 -->
+      <div class="screen" id="s-jobs" role="tabpanel" aria-labelledby="t-jobs" data-url="localhost:9480/repos/new?step=jobs" hidden>
+        <div class="appnav"><span class="brand"><span class="glyph"></span>Lantern</span><nav><a>Overview</a><a class="on">Repositories</a><a>Runners</a><a>Settings</a></nav><span class="grow"></span><span class="avatar">BK</span></div>
+        <div class="page">
+          <div class="stack" style="gap:16px"><h1 class="display-md">Choose which CI jobs Lantern runs</h1>
+            <div class="stepper"><span class="done"><b>✓</b>Link and token</span><span class="done"><b>✓</b>Verify access</span><span class="on"><b>3</b>Choose CI jobs</span><span><b>4</b>Review</span></div></div>
+          <div class="split">
+            <div>
+              <div class="wf"><header><span class="mono">v2-verify.yml</span><span class="help">on pull_request, push</span></header>
+                <label class="job"><input type="checkbox" checked data-j><div><span class="jn">verify</span><div class="jd"><code>[self-hosted, lighthouse-ci]</code> · lint, typecheck, tests, web build</div></div><span class="pill st-ready">Compatible</span></label></div>
+              <div class="wf"><header><span class="mono">migration-integrity.yml</span><span class="help">on pull_request, push</span></header>
+                <label class="job"><input type="checkbox" checked data-j><div><span class="jn">migration-integrity</span><div class="jd"><code>[self-hosted, lighthouse-ci]</code></div></div><span class="pill st-ready">Compatible</span></label></div>
+              <div class="wf"><header><span class="mono">merge-gate.yml</span><span class="help">on pull_request</span></header>
+                <label class="job"><input type="checkbox" data-j data-hosted><div><span class="jn">up-to-date</span><div class="jd"><code>ubuntu-latest</code> · runs on GitHub's machines today. Tick it to get the one-line change to commit:</div><pre class="yaml" style="margin-top:8px;padding:10px 14px;font-size:12px">- runs-on: ubuntu-latest
++ runs-on: ${{ fromJSON(vars.LANTERN_RUNNER || '"ubuntu-latest"') }}</pre><div class="jd" style="margin-top:6px">Until you commit it, the job keeps running on GitHub. Nothing breaks.</div></div><span class="pill st-hosted">GitHub-hosted</span></label></div>
+              <div class="wf"><header><span class="mono">onboarding-tui-tests.yml</span><span class="help">on pull_request</span></header>
+                <label class="job"><input type="checkbox" data-j data-hosted><div><span class="jn">unit-tests</span><div class="jd"><code>ubuntu-latest</code> · Go tests, fine where it is.</div></div><span class="pill st-hosted">GitHub-hosted</span></label></div>
+              <div class="wf"><header><span class="mono">deploy-staging.yml</span><span class="help">on push to staging</span></header>
+                <div class="job disabled"><input type="checkbox" disabled aria-label="deploy-staging not selectable"><div><span class="jn">deploy</span><div class="jd">Needs label <code>billy-staging</code>, which no runner has, so today it waits 24 h and fails. Lantern never runs deploy jobs.</div>
+                  <div class="fix"><b>Choose:</b> <label><input type="radio" name="ds" checked> served by a deploy runner elsewhere</label> &nbsp; <label><input type="radio" name="ds"> remind me later</label></div></div><span class="pill st-attn">No runner</span></div></div>
+              <div class="wf"><header><span class="mono">deploy-prod.yml</span><span class="help">on push to main</span></header>
+                <div class="job disabled"><input type="checkbox" disabled aria-label="deploy-prod not selectable"><div><span class="jn">deploy</span><div class="jd">Label comes from <code>vars.PROD_RUNNER_LABEL</code>, which isn't set on the repo. Deploy job, so it stays off Lantern.</div></div><span class="pill st-warn">Unresolved</span></div></div>
+            </div>
+            <div class="stack" style="position:sticky;top:16px">
+              <div class="card stack"><h3 class="title-sm">Runner labels</h3><p class="body-sm">Lantern registers these. Jobs whose <code>runs-on</code> matches get offered to it.</p><div class="row"><span class="pill">self-hosted</span><span class="pill">lighthouse-ci</span><button class="btn btn-text btn-sm">Edit</button></div></div>
+              <div class="card stack"><h3 class="title-sm">When a new job appears later</h3><p class="body-sm">If someone adds a job to a workflow after today:</p>
+                <label class="row body-sm" style="gap:8px"><input type="radio" name="nj" checked> Run it on Lantern automatically if its labels match <span class="pill st-ready">Default</span></label>
+                <label class="row body-sm" style="gap:8px"><input type="radio" name="nj"> Wait until I tick it here</label>
+                <span class="help">New jobs show a "New" badge on the repository page either way.</span></div>
+              <div class="card-cream stack"><h3 class="title-sm">What an untick means</h3><p class="body-sm">Lantern won't pick that job up. It stays in GitHub's queue for another runner with the same label, which lets you move jobs over one by one.</p></div>
+            </div>
+          </div>
+          <div class="sumbar"><span><b id="selcount">2 jobs</b> will run on Lantern</span><span>2 stay on GitHub</span><span>2 deploy jobs handled elsewhere</span><span class="grow"></span><button class="btn btn-on-color btn-sm">Continue to review</button></div>
+        </div>
+      </div>
+
+      <!-- STEP 4 -->
+      <div class="screen" id="s-review" role="tabpanel" aria-labelledby="t-review" data-url="localhost:9480/repos/new?step=review" hidden>
+        <div class="appnav"><span class="brand"><span class="glyph"></span>Lantern</span><nav><a>Overview</a><a class="on">Repositories</a><a>Runners</a><a>Settings</a></nav><span class="grow"></span><span class="avatar">BK</span></div>
+        <div class="page">
+          <div class="stack" style="gap:16px"><h1 class="display-md">Review and save</h1>
+            <div class="stepper"><span class="done"><b>✓</b>Link and token</span><span class="done"><b>✓</b>Verify access</span><span class="done"><b>✓</b>Choose CI jobs</span><span class="on"><b>4</b>Review</span></div></div>
+          <div class="split">
+            <div class="stack" style="gap:16px">
+              <div class="card"><dl class="kv">
+                <dt>Repository</dt><dd>FastCodeAI/Billy · saved as <code>billy</code></dd>
+                <dt>Signs in with</dt><dd>Fine-grained token · expires 26 Dec 2026</dd>
+                <dt>Runner labels</dt><dd>self-hosted, lighthouse-ci</dd>
+                <dt>Jobs on Lantern</dt><dd>v2-verify › verify, migration-integrity › migration-integrity</dd>
+                <dt>Handled elsewhere</dt><dd>deploy-staging › deploy, deploy-prod › deploy</dd>
+                <dt>Size per job</dt><dd>Default · 2 GiB reserved, up to 4 GiB and 4 CPUs <button class="btn btn-text btn-sm">Change</button></dd>
+                <dt>New jobs later</dt><dd>Run on Lantern automatically</dd>
+                <dt>At most in parallel</dt><dd>8 jobs</dd>
+                <dt>Warm cache</dt><dd>On · Docker layers and package caches kept between jobs</dd>
+              </dl></div>
+              <details class="card"><summary class="title-sm" style="cursor:pointer">Saved as a Repository record (same as <code>lanternctl get repo billy -o yaml</code>)</summary>
+<pre class="yaml" style="margin-top:16px">apiVersion: lantern.dev/v1alpha1
+kind: Repository
+metadata:
+  name: billy
+spec:
+  github: FastCodeAI/Billy
+  credentialRef: billy-token
+  labels: [self-hosted, lighthouse-ci]
+  profile: default
+  jobs:
+    newJobs: auto        # or: manual
+    run:
+    - v2-verify.yml:verify
+    - migration-integrity.yml:migration-integrity
+  ignoreJobs:
+  - deploy-staging.yml:deploy
+  - deploy-prod.yml:deploy</pre></details>
+            </div>
+            <div class="stack">
+              <div class="fcard f-teal"><h3 class="title-md">Ready to start</h3><p class="body-sm soft">After saving, Lantern registers its runners with GitHub and waits for the first job. Push a commit or re-run a workflow to see it land here.</p><button class="btn btn-on-color" style="justify-self:start">Save and start</button><button class="btn btn-text" style="justify-self:start;color:#fff">Save, start later</button></div>
+              <div class="card-cream stack"><h3 class="title-sm">Old runners still on <code>lighthouse-ci</code>?</h3><p class="body-sm">They keep taking jobs alongside Lantern until you switch them off. Nothing breaks either way.</p></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- REPO PAGE -->
+      <div class="screen" id="s-repo" role="tabpanel" aria-labelledby="t-repo" data-url="localhost:9480/repos/notetaker" hidden>
+        <div class="appnav"><span class="brand"><span class="glyph"></span>Lantern</span><nav><a>Overview</a><a class="on">Repositories</a><a>Runners</a><a>Settings</a></nav><span class="grow"></span><span class="avatar">BK</span></div>
+        <div class="page">
+          <div style="display:flex;justify-content:space-between;align-items:end;gap:24px;flex-wrap:wrap">
+            <div class="stack" style="gap:8px"><span class="eyebrow">stencilman/lighthouse-notetaker</span><h1 class="display-md">lighthouse-notetaker</h1><div class="row"><span class="pill st-ready"><span class="dot"></span>Ready</span><span class="pill">self-hosted · billy-ci</span><span class="pill">24 of 26 jobs on Lantern</span></div></div>
+            <div class="row"><button class="btn btn-secondary btn-sm">Run checks</button><button class="btn btn-secondary btn-sm">Pause</button><button class="btn btn-secondary btn-sm">Clear cache</button></div>
+          </div>
+          <div class="tabs"><button class="tab" aria-selected="true">Runs</button><button class="tab" aria-selected="false">CI jobs</button><button class="tab" aria-selected="false">Checks</button><button class="tab" aria-selected="false">Settings</button></div>
+          <div class="split">
+            <div class="card" style="padding:8px">
+              <table class="t">
+                <thead><tr><th>Job</th><th>Workflow</th><th>Runner</th><th>Waited</th><th>Took</th><th>Result</th></tr></thead>
+                <tbody>
+                  <tr><td><b>Tests</b></td><td>ci.yml</td><td class="mono">lnt-notetaker-7c1e04aa</td><td class="num">4s</td><td class="num">6m 12s</td><td><span class="pill st-ready">Passed</span></td></tr>
+                  <tr><td><b>Mypy</b></td><td>ci.yml</td><td class="mono">lnt-notetaker-19b2d3f0</td><td class="num">3s</td><td class="num">1m 40s</td><td><span class="pill st-ready">Passed</span></td></tr>
+                  <tr><td><b>Meeting bot — control plane</b></td><td>ci.yml</td><td class="mono">lnt-notetaker-a0c6e912</td><td class="num">2m 58s</td><td class="num">—</td><td><span class="pill st-check">Running</span></td></tr>
+                  <tr><td><b>Trivy (fs)</b></td><td>security-scan.yml</td><td class="mono">lnt-notetaker-55e1b7c3</td><td class="num">5s</td><td class="num">2m 03s</td><td><span class="pill st-attn">Failed</span></td></tr>
+                  <tr><td><b>Gitleaks</b></td><td>ci.yml</td><td class="mono">lnt-notetaker-0d9a4be1</td><td class="num">4s</td><td class="num">38s</td><td><span class="pill st-ready">Passed</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="stack">
+              <div class="fcard f-sage" style="padding:24px"><span class="caption soft">Warm cache</span><span class="big num">3<span style="font-size:18px"> of 4 leases · 21 GiB</span></span><span class="body-sm soft">Hit rate 82% this week. Repeat runs skip Docker layer rebuilds.</span></div>
+              <div class="card stack"><h3 class="title-sm">Events</h3><div class="events">
+                <div><time>09:41</time><span>First job on Lantern passed. Canary check complete.</span></div>
+                <div><time>09:12</time><span>Registered runner set <code>billy-ci</code> with GitHub.</span></div>
+                <div><time>09:11</time><span>All access checks passed.</span></div></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- HOW -->
+<section class="band" id="how">
+  <div class="band-head">
+    <span class="eyebrow">04 · How it works</span>
+    <h2 class="display-md">What the console needs underneath</h2>
+    <p>Most of this already exists behind <code>lanternctl</code>. Three pieces are new.</p>
+  </div>
+  <div class="cols">
+    <div class="fcard f-teal"><h3 class="title-md">Job selection is real</h3><p class="body-sm" class="soft">GitHub offers Lantern every queued job that matches its labels. Lantern will accept only the ticked ones and leave the rest in the queue for other runners. No workflow file changes. New field: <code>spec.jobs.run</code>.</p></div>
+    <div class="fcard f-sage"><h3 class="title-md">Token checks are the existing preflight</h3><p class="body-sm soft">Each permission is probed with a harmless request, and GitHub's reply names what's missing. Workflow reading, <code>runs-on</code> resolution and deploy-job detection come from the same engine that already classified your three repos.</p></div>
+    <div class="fcard f-ochre"><h3 class="title-md">Served by lanternd, safely</h3><p class="body-sm soft">Listens on localhost only (decided). Open it on the server, or from your laptop with <code>ssh -L 9480:localhost:9480 fastcode-nuc</code>. Tokens are write-only and never sent back to the browser.</p></div>
+    <div class="fcard f-cream"><h3 class="title-md">Everything is saved</h3><ul class="clean body-sm"><li>Repository record: link, labels, chosen jobs, size, cache</li><li>Token: encrypted on this host</li><li>Check results with their fixes, re-run every 6 hours</li><li>Runs and events history</li></ul></div>
+  </div>
+</section>
+
+<!-- DECISIONS -->
+<section class="band" id="decide">
+  <div class="band-head">
+    <span class="eyebrow">05 · For your review</span>
+    <h2 class="display-md">All decisions made</h2>
+  </div>
+  <div class="qs">
+    <div class="q"><span class="qn">Decided</span><div><p><b>Where it opens:</b> localhost only, at <code>localhost:9480</code>. From a laptop: <code>ssh -L 9480:localhost:9480 fastcode-nuc</code>.</p></div></div>
+    <div class="q"><span class="qn">Decided</span><div><p><b>Sign-in:</b> an API key. No user accounts: <code>lanternctl ui key</code> prints it, you paste it once, and <code>--rotate</code> signs everyone out.</p></div></div>
+    <div class="q"><span class="qn">Decided</span><div><p><b>GitHub-hosted jobs:</b> the console shows the one-line change and you commit it. Lantern keeps read-only access to code.</p></div></div>
+    <div class="q"><span class="qn">Decided</span><div><p><b>New jobs added later:</b> asked during onboarding. The default is "run on Lantern automatically".</p></div></div>
+  </div>
+</section>
+
+<footer class="foot">
+  <span class="eyebrow">Iteration log</span>
+  <div class="changelog">
+    <div><b>v4</b><span>Sign in with an API key (new Sign in screen). GitHub-hosted jobs show the exact one-line change inline in step 3. The console address is localhost:9480. Building starts from this version.</span></div>
+    <div><b>v3</b><span>Localhost only. Step 3 asks what to do with jobs added later (default: run automatically), also shown in Review and the saved record. The sign-in and GitHub-hosted questions are reworded in plain terms.</span></div>
+    <div><b>v2</b><span>Corners tightened to 2–8px everywhere (buttons 5px, cards 6px, feature cards 8px, badges 4px). Palette dimmed. Peach, lavender and pink removed; cards now use teal, sage, ochre and slate, with brick only for things that need you. Canvas and status colours toned down to match.</span></div>
+    <div><b>v1</b><span>First proposal: brand board, page map, 6 screens, job selection mechanism, 4 open questions.</span></div>
+  </div>
+  <p class="help">Leave comments on this page or reply in the session. Each round updates this same link and adds a line here.</p>
+</footer>
+</div>
+
+<script>
+(function(){
+  var tabs=[].slice.call(document.querySelectorAll('.viewer .tabs [role=tab]'));
+  var url=document.getElementById('urlbar');
+  function show(id){
+    tabs.forEach(function(t){
+      var on=t.getAttribute('aria-controls')===id;
+      t.setAttribute('aria-selected',on?'true':'false');
+      document.getElementById(t.getAttribute('aria-controls')).hidden=!on;
+      if(on) url.textContent=document.getElementById(id).getAttribute('data-url');
+    });
+    try{localStorage.setItem('lantern-screen',id)}catch(e){}
+  }
+  tabs.forEach(function(t){t.addEventListener('click',function(){show(t.getAttribute('aria-controls'))})});
+  var start='s-overview';
+  var hash=(location.hash||'').slice(1);
+  if(document.getElementById('s-'+hash)) start='s-'+hash;
+  else { try{var saved=localStorage.getItem('lantern-screen'); if(saved&&document.getElementById(saved)) start=saved;}catch(e){} }
+  show(start);
+  var boxes=[].slice.call(document.querySelectorAll('input[data-j]'));
+  var count=document.getElementById('selcount');
+  function upd(){var n=boxes.filter(function(b){return b.checked}).length;count.textContent=n+(n===1?' job':' jobs');}
+  boxes.forEach(function(b){b.addEventListener('change',upd)});upd();
+})();
+</script>
