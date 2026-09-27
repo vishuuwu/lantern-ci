@@ -228,8 +228,12 @@ func (r *run) checkCredentialAndRepo(ctx context.Context) bool {
 	case errors.Is(err, github.ErrNotFound):
 		r.set(cc, v1alpha1.ConditionTrue, "Valid", "GitHub accepted the credential")
 		msg := fmt.Sprintf("404 for %s: the repository does not exist, is not granted to this token, or the organization has not approved the token", r.repo.Spec.GitHub)
+		fix, code := r.notFoundFix(), "RepoNotFound"
+		if m, f, ok := r.personalRepoCollaborator(ctx, gh); ok {
+			msg, fix, code = m, f, "PersonalRepoNotOwner"
+		}
 		r.set(rc, v1alpha1.ConditionFalse, "NotFound", msg)
-		r.finding(v1alpha1.SeverityError, rc, "RepoNotFound", r.repo.Spec.GitHub, msg, r.notFoundFix())
+		r.finding(v1alpha1.SeverityError, rc, code, r.repo.Spec.GitHub, msg, fix)
 		r.blockAfter(rc, "repository is not accessible")
 		return false
 	case errors.As(err, &forbidden):
@@ -277,6 +281,33 @@ func (r *run) checkCredentialAndRepo(ctx context.Context) bool {
 	}
 	r.set(rc, v1alpha1.ConditionTrue, "Accessible", fmt.Sprintf("%s is accessible (%s, default branch %s)", info.FullName, info.Visibility, info.DefaultBranch))
 	return true
+}
+
+// identityProber is implemented by the GitHub client; fakes may omit it.
+type identityProber interface {
+	Identity(ctx context.Context, owner string) (tokenLogin, ownerType string)
+}
+
+// personalRepoCollaborator recognises the most common 404: a fine-grained
+// token made by someone other than the owner of a personal-account repo.
+// GitHub only lets such a token reach repos owned by its resource owner, so
+// collaborators' tokens can't, and only the owner can register runners.
+func (r *run) personalRepoCollaborator(ctx context.Context, gh core.GitHub) (msg, fix string, ok bool) {
+	if r.cred.Type == "app" || !strings.HasPrefix(r.cred.Token, "github_pat_") {
+		return "", "", false
+	}
+	ip, isProber := gh.(identityProber)
+	if !isProber {
+		return "", "", false
+	}
+	owner, _, _ := strings.Cut(r.repo.Spec.GitHub, "/")
+	login, ownerType := ip.Identity(ctx, owner)
+	if ownerType != "User" || login == "" || strings.EqualFold(login, owner) {
+		return "", "", false
+	}
+	msg = fmt.Sprintf("%s is a personal account, and this token belongs to %s. A fine-grained token only reaches a personal account's private repositories when that account created it, so a collaborator's token gets a 404. Only the owner can register self-hosted runners there.", owner, login)
+	fix = fmt.Sprintf("Ask %s to create the token (resource owner: %s; repository access: only %s; permissions: Administration read and write, Actions read, Contents read, Variables read and write). Or transfer the repository to an organization and create the token or a GitHub App there.", owner, owner, r.repo.Spec.GitHub)
+	return msg, fix, true
 }
 
 func (r *run) notFoundFix() string {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -254,4 +255,24 @@ func (c *Client) optionalGet(ctx context.Context, suffix string, out any) (bool,
 	default:
 		return false, err
 	}
+}
+
+// Identity answers who a 404 involves: the token's own login and the repo
+// owner's account type ("User" or "Organization"). Preflight uses it to
+// explain the personal-account restriction on fine-grained tokens. Either
+// value is "" when GitHub doesn't say (e.g. App tokens have no /user).
+func (c *Client) Identity(ctx context.Context, owner string) (tokenLogin, ownerType string) {
+	var me struct {
+		Login string `json:"login"`
+	}
+	if _, err := c.getJSON(ctx, "/user", &me); err == nil {
+		tokenLogin = me.Login
+	}
+	var o struct {
+		Type string `json:"type"`
+	}
+	if _, err := c.getJSON(ctx, "/users/"+url.PathEscape(owner), &o); err == nil {
+		ownerType = o.Type
+	}
+	return tokenLogin, ownerType
 }

@@ -468,3 +468,40 @@ func TestWorkflowConditionEdgeCases(t *testing.T) {
 		require.Contains(t, unresolved[0].Message, "could not be read")
 	})
 }
+
+// identityGitHub adds the optional Identity probe to the fake.
+type identityGitHub struct {
+	*fakeGitHub
+	login, ownerType string
+}
+
+func (g identityGitHub) Identity(context.Context, string) (string, string) {
+	return g.login, g.ownerType
+}
+
+func TestNotFoundExplainsPersonalRepoCollaborator(t *testing.T) {
+	run := func(login, ownerType string) core.PreflightResult {
+		gh := healthyGitHub(nil)
+		gh.probeErr = github.ErrNotFound
+		p, err := New(Options{
+			GitHubFactory: func(v1alpha1.Repository, core.Credential) (core.GitHub, error) {
+				return identityGitHub{gh, login, ownerType}, nil
+			},
+			Now: func() time.Time { return testNow },
+		}, nil)
+		require.NoError(t, err)
+		res := p.Run(context.Background(), testRepo(), core.Credential{Ref: "app-pat", Type: "pat", Token: "github_pat_x"})
+		checkInvariants(t, res)
+		return res
+	}
+
+	res := run("bishal", "User")
+	fs := findingsWith(res, "PersonalRepoNotOwner")
+	require.Len(t, fs, 1)
+	require.Contains(t, fs[0].Message, "acme is a personal account, and this token belongs to bishal")
+	require.Contains(t, fs[0].Fix, "Ask acme to create the token")
+
+	// The owner's own token, or an organization repo, keeps the generic advice.
+	require.Len(t, findingsWith(run("acme", "User"), "RepoNotFound"), 1)
+	require.Len(t, findingsWith(run("bishal", "Organization"), "RepoNotFound"), 1)
+}

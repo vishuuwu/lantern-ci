@@ -647,3 +647,19 @@ func TestFactoryAndConfigURL(t *testing.T) {
 	_, err = Factory(nil, "", nil)(v1alpha1.Repository{Spec: v1alpha1.RepositorySpec{GitHub: "bad"}}, patCred("x"))
 	require.Error(t, err)
 }
+
+func TestIdentity(t *testing.T) {
+	f := newFakeAPI(t)
+	f.handle("GET /user", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"login": "bishal"}) })
+	f.handle("GET /users/stencilman", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"type": "User"}) })
+	c := newTestClient(t, f, patCred("github_pat_x"))
+
+	login, typ := c.Identity(context.Background(), "stencilman")
+	require.Equal(t, "bishal", login)
+	require.Equal(t, "User", typ)
+
+	// Unknown owner and no /user (e.g. App tokens) degrade to empty values.
+	login, typ = c.Identity(context.Background(), "nobody")
+	require.Equal(t, "bishal", login)
+	require.Empty(t, typ)
+}
