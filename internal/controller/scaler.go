@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/actions/scaleset"
 	"github.com/actions/scaleset/listener"
@@ -246,7 +245,6 @@ func (c *Controller) pumpOnce(ctx context.Context, rs *repoRuntime, pc pumpConfi
 		}
 		ticket, dec := c.deps.Admitter.TryAcquire(name, pc.profile, pc.cap)
 		if !dec.Admitted {
-			c.m.AdmissionDenials.WithLabelValues(denialLabel(dec.Reason)).Inc()
 			c.noteWaiting(rs, dec.Reason)
 			return now.Add(admissionRetry)
 		}
@@ -303,23 +301,6 @@ func (c *Controller) noteWaiting(rs *repoRuntime, reason string) {
 	}
 }
 
-// denialLabel keeps the metric's cardinality bounded: "disk 87% >= 85%" and
-// "disk 90% >= 85%" both become "disk".
-func denialLabel(reason string) string {
-	r := strings.ToLower(reason)
-	if i := strings.IndexFunc(r, unicode.IsDigit); i >= 0 {
-		r = r[:i]
-	}
-	r = strings.TrimFunc(r, func(x rune) bool { return !unicode.IsLetter(x) })
-	if len(r) > 40 {
-		r = r[:40]
-	}
-	if r == "" {
-		return "unknown"
-	}
-	return r
-}
-
 // startRunner acquires a lease, mints a JIT config and starts the container.
 // Ownership of the ticket and lease stays with the runner entry in c.runners:
 // whoever removes the entry (this function on failure, or the exit consumer)
@@ -341,9 +322,6 @@ func (c *Controller) startRunner(ctx context.Context, rs *repoRuntime, r *runner
 			c.log.Warn("cache lease unavailable; starting without warm cache", slog.String("repo", name), slog.Any("err", err))
 		case l != nil:
 			lease = l
-			if !l.Fresh {
-				c.m.CacheHits.WithLabelValues(name).Inc()
-			}
 		}
 	}
 	c.mu.Lock()
@@ -487,7 +465,6 @@ func (c *Controller) breakerOpened(name, reason string) {
 	st := c.deps.Breaker.State(name)
 	msg := fmt.Sprintf("%d consecutive infrastructure failures (last: %s); new runners paused until %s",
 		st.Failures, reason, st.RetryAt.Format(time.RFC3339))
-	c.m.BreakerOpen.WithLabelValues(name).Set(1)
 	c.mu.Lock()
 	var ev *core.Event
 	if rs := c.repos[name]; rs != nil {

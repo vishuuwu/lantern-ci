@@ -554,13 +554,6 @@ func TestRunnerIDFormat(t *testing.T) {
 	require.NotEqual(t, newRunnerID("a"), newRunnerID("a"))
 }
 
-func TestDenialLabelIsLowCardinality(t *testing.T) {
-	require.Equal(t, "disk", denialLabel("disk 87% >= 85%"))
-	require.Equal(t, "memory pressure", denialLabel("memory pressure 31.2"))
-	require.Equal(t, "memory budget", denialLabel("memory budget"))
-	require.Equal(t, "unknown", denialLabel(""))
-}
-
 func TestBackoffGrowsAndCaps(t *testing.T) {
 	b := backoff{min: time.Second, max: 10 * time.Second}
 	var last time.Duration

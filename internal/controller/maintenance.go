@@ -21,17 +21,6 @@ func (c *Controller) maintenance(ctx context.Context) {
 func (c *Controller) maintain(ctx context.Context) {
 	now := c.clk.Now()
 	snap := c.deps.Admitter.Snapshot()
-	c.m.MemoryBudgetBytes.Set(float64(snap.MemoryBudget))
-	c.m.MemoryReservedBytes.Set(float64(snap.MemoryReserved))
-	c.m.DiskUsedRatio.Set(snap.DiskUsedPct / 100)
-	c.m.PSISomeAvg10.WithLabelValues("cpu").Set(snap.PSI.CPU)
-	c.m.PSISomeAvg10.WithLabelValues("memory").Set(snap.PSI.Memory)
-	c.m.PSISomeAvg10.WithLabelValues("io").Set(snap.PSI.IO)
-	if c.deps.Cache != nil {
-		for repo, b := range c.deps.Cache.Usage() {
-			c.m.CacheBytes.WithLabelValues(repo).Set(float64(b))
-		}
-	}
 
 	var preflights []string
 	var evs []*core.Event
@@ -46,12 +35,6 @@ func (c *Controller) maintain(ctx context.Context) {
 
 	for _, name := range names {
 		bs := c.deps.Breaker.State(name)
-		open := 0.0
-		if bs.Open {
-			open = 1
-		}
-		c.m.BreakerOpen.WithLabelValues(name).Set(open)
-
 		c.mu.Lock()
 		rs := c.repos[name]
 		if rs == nil {

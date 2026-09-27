@@ -12,17 +12,9 @@ func TestNewRegistersSpecNames(t *testing.T) {
 	m := New(reg)
 
 	m.Runners.WithLabelValues("r", "busy").Set(1)
-	m.AdmissionDenials.WithLabelValues("memory budget").Inc()
-	m.MemoryReservedBytes.Set(1)
-	m.MemoryBudgetBytes.Set(2)
-	m.DiskUsedRatio.Set(0.5)
-	m.PSISomeAvg10.WithLabelValues("io").Set(3)
-	m.BreakerOpen.WithLabelValues("r").Set(1)
 	m.JobsTotal.WithLabelValues("r", "succeeded").Inc()
 	m.JobDuration.WithLabelValues("r").Observe(10)
 	m.QueueWait.WithLabelValues("r").Observe(1)
-	m.CacheBytes.WithLabelValues("r").Set(100)
-	m.CacheHits.WithLabelValues("r").Inc()
 
 	families, err := reg.Gather()
 	require.NoError(t, err)
@@ -32,17 +24,9 @@ func TestNewRegistersSpecNames(t *testing.T) {
 	}
 	require.ElementsMatch(t, []string{
 		"lantern_runners",
-		"lantern_admission_denials_total",
-		"lantern_memory_reserved_bytes",
-		"lantern_memory_budget_bytes",
-		"lantern_disk_used_ratio",
-		"lantern_psi_some_avg10",
-		"lantern_breaker_open",
 		"lantern_jobs_total",
 		"lantern_job_duration_seconds",
 		"lantern_queue_wait_seconds",
-		"lantern_cache_bytes",
-		"lantern_cache_hits_total",
 	}, names)
 }
 
