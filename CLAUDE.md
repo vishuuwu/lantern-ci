@@ -25,6 +25,7 @@ Lantern is a generic self-hosted GitHub Actions runner service: an autoscaler bu
 
 ## This host (fastcode-nuc) is shared production
 - **Never do these here:** sudo, stopping or restarting services, `docker system prune`, or touching containers outside the `dev.lantern.*` labels.
+- **No live fixes, ever.** Don't repair a deployed host by hand, not even Lantern's own resources. Fix the installer or the daemon so that `lantern.sh install`/`upgrade` converges the host, commit, run `make dist`, and give the user the command. Every server must be reproducible from the repo.
 - **Legacy CI fleets are still live:** `lhos-ci-runner@*` and `billy-ci-runner@*`. Retire them only via `docs/migration.md`.
 - **Lantern is not installed yet.** The install needs root; that is step 2 in GO-LIVE.md.
 - **Memory:** billybot reserves 11.6Gi through MemoryMin, so the auto CI memory budget is 6.6Gi.

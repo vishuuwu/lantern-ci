@@ -580,6 +580,9 @@ re-renders units from lantern.yaml. It does not start lanternd (use 'up').
                             installer does not need a docker restart
   --with-mirror             run a registry pull-through mirror for jobs
   --with-firewall           install the nftables egress firewall for jobs
+  --operator USER           add USER to the '$LANTERN_GROUP' group so they can use
+                            lanternctl and the console key (repeatable; also
+                            LANTERN_OPERATORS="a b" in lantern.env)
   --no-image                skip building/loading the runner image
   --rebuild-image           rebuild the runner image even if present
   --force                   continue past failed host requirements
@@ -588,7 +591,7 @@ EOF
 
 cmd_install() {
 	local vol_size="" vol_dev="" sysbox=0 mirror=0 firewall=0 image=1 rebuild=0 force=0
-	local sysbox_args=() units_changed=0
+	local sysbox_args=() units_changed=0 operators=()
 	while (($#)); do
 		case "$1" in
 		--with-volume) vol_size="${2:?--with-volume needs a size, e.g. 200G}"; shift ;;
@@ -597,6 +600,7 @@ cmd_install() {
 		--allow-docker-restart | --preseed-docker-network) sysbox_args+=("$1") ;;
 		--with-mirror) mirror=1 ;;
 		--with-firewall) firewall=1 ;;
+		--operator) operators+=("${2:?--operator needs a user name}"); shift ;;
 		--no-image) image=0 ;;
 		--rebuild-image) rebuild=1 ;;
 		--force) force=1 ;;
@@ -617,6 +621,9 @@ cmd_install() {
 	fi
 
 	install_user
+	# shellcheck disable=SC2206 # LANTERN_OPERATORS is a space-separated list
+	operators+=(${LANTERN_OPERATORS:-})
+	install_operators "${operators[@]}"
 	if [[ -n "$vol_size" ]]; then
 		log_step "Data volume"
 		local vargs=(--mount "${RV[DATA_DIR]}" --owner "$LANTERN_USER:$LANTERN_GROUP")
@@ -698,6 +705,21 @@ install_user() {
 			--home-dir "${RV[DATA_DIR]}" --no-create-home --shell "$(nologin_shell)" \
 			--comment "Lantern CI runner service" "$LANTERN_USER"
 	fi
+}
+
+# install_operators USER...: add operators to the lantern group (idempotent).
+install_operators() {
+	local u
+	for u in "$@"; do
+		[[ -n "$u" ]] || continue
+		id -u "$u" >/dev/null 2>&1 || die "operator $u: no such user"
+		if id -nG "$u" | grep -qw "$LANTERN_GROUP"; then
+			log_ok "operator $u is in $LANTERN_GROUP"
+		else
+			as_root usermod -aG "$LANTERN_GROUP" "$u"
+			log_info "added $u to $LANTERN_GROUP (takes effect at their next login, or run: newgrp $LANTERN_GROUP)"
+		fi
+	done
 }
 
 # ensure_dir PATH MODE OWNER:GROUP
@@ -893,21 +915,35 @@ install_units() {
 }
 
 install_network() {
-	local net="${RV[NETWORK]}" args
+	local net="${RV[NETWORK]}" args cur icc bridge managed attached
 	log_step "Docker network"
-	if docker_read network inspect "$net" >/dev/null 2>&1; then
-		log_ok "network $net exists"
-		return 0
-	fi
 	# A fixed bridge name lets the egress firewall match the interface
-	# without depending on docker's generated br-<id> name.
-	# Matches what lanternd's executor creates: managed label, and no
-	# inter-container traffic so one job cannot reach another.
+	# without depending on docker's generated br-<id> name. The managed label
+	# and disabled inter-container traffic match what lanternd's executor
+	# creates, so one job cannot reach another.
 	args=(network create --driver bridge --label dev.lantern.component=network
 		--label dev.lantern.managed=true
 		-o "com.docker.network.bridge.name=$LANTERN_NETWORK_BRIDGE"
 		-o com.docker.network.bridge.enable_icc=false)
 	[[ -n "$LANTERN_NETWORK_SUBNET" ]] && args+=(--subnet "$LANTERN_NETWORK_SUBNET")
+
+	if cur="$(docker_read network inspect "$net" --format \
+		'{{index .Options "com.docker.network.bridge.enable_icc"}}|{{index .Options "com.docker.network.bridge.name"}}|{{index .Labels "dev.lantern.managed"}}|{{len .Containers}}' 2>/dev/null)"; then
+		# '|'-separated: missing options print as empty fields, which a
+		# whitespace split would collapse and shift.
+		IFS='|' read -r icc bridge managed attached <<<"$cur"
+		if [[ "$icc" == false && "$bridge" == "$LANTERN_NETWORK_BRIDGE" && "$managed" == true ]]; then
+			log_ok "network $net exists with the expected settings"
+			return 0
+		fi
+		if ((attached > 0)); then
+			log_warn "network $net has outdated settings (icc=${icc:-unset} bridge=${bridge:-auto} managed=${managed:-unset}) but $attached container(s) use it"
+			log_info "run 'lantern down --drain' and re-run install to replace it"
+			return 0
+		fi
+		log_info "network $net has outdated settings (icc=${icc:-unset} bridge=${bridge:-auto} managed=${managed:-unset}); replacing it (no containers attached)"
+		docker_cmd network rm "$net"
+	fi
 	docker_cmd "${args[@]}" "$net"
 }
 
