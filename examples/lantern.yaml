@@ -1,0 +1,158 @@
+# lantern.yaml: host-level configuration for lanternd.
+#
+# Every field is optional. The values below are the defaults; an empty value
+# ("") or 0 means "use the default", and fields marked "auto" are derived from
+# this host at startup. Unknown fields are rejected, so typos fail loudly.
+# Check what the daemon resolved with `lanternctl status`.
+#
+# Sizes accept a byte count ("1024"), binary units ("512Mi", "10Gi", "1Ti") or
+# decimal units ("20G"). Durations are Go durations ("30s", "15m", "6h").
+
+# Jobs, caches and state live here. Put it on its own XFS volume mounted with
+# prjquota so a full CI disk can never fill / and per-job quotas work.
+dataDir: /var/lib/lantern
+# SQLite state. "" = <dataDir>/state.db.
+stateDB: ""
+# Unix socket served to lanternctl.
+socket: /run/lantern/lantern.sock
+# Serves /metrics and /healthz. "off" disables it.
+metricsAddr: 127.0.0.1:9477
+# Credentials stored with `lanternctl creds set` (encrypted with systemd-creds).
+credentialsDir: /etc/lantern/credentials
+# Optional directory of Repository YAML applied at boot (GitOps).
+reposDir: /etc/lantern/repos.d
+# debug | info | warn | error
+logLevel: info
+
+resources:
+  # systemd slice that every job container is placed in.
+  slice: lantern.slice
+  # cpuset CI may use, e.g. "4-15". "" = auto: every CPU except the first
+  # reservedCPUs, which stay free for the rest of the host.
+  cpus: ""
+  # CPUs kept out of the auto cpuset. 0 = auto: max(1, ncpu/4).
+  reservedCPUs: 0
+  # Slice CPU and IO weights (1-10000). Other services default to 100, so CI
+  # gets idle capacity but yields under contention.
+  cpuWeight: 25
+  ioWeight: 25
+  # Admission ceiling for the summed memory reservations of running jobs.
+  # "" = auto: 35% of (MemTotal - memory.min of other top-level slices),
+  # at least 2Gi, and always leaving 2Gi for the host.
+  memoryBudget: ""
+  # Hard memory cap of the slice. "" = memoryBudget * 1.2.
+  memoryMax: ""
+  # PSI avg10 "some" percentages above which admission pauses.
+  # A negative value disables a check; for CPU, 0 also disables it.
+  maxMemoryPressure: 20
+  maxIOPressure: 40
+  maxCPUPressure: 0
+  # oom_score_adj of job containers, so the kernel kills CI before the host's
+  # own services. 0 = default.
+  oomScoreAdj: 800
+  # Global cap on concurrent runners, whatever the budget allows.
+  maxRunners: 64
+
+disk:
+  # Percent of the data volume used at which cache leases are evicted (LRU).
+  evictAtPercent: 70
+  # Percent used at which admission refuses new runners. Must exceed evictAtPercent.
+  stopAtPercent: 85
+  # Admission also refuses below this much free space...
+  minFree: 20Gi
+  # ...or below this percentage of free inodes.
+  minFreeInodesPercent: 5
+  # Per-job disk quotas: auto (XFS project quota when the data dir supports
+  # it, otherwise none) | xfs (required; startup fails without it) | none.
+  quota: auto
+
+runner:
+  # Default runner image; a Repository can override it with spec.image.
+  image: ghcr.io/lantern-ci/runner:latest
+  # Docker inside jobs: auto (sysbox-runc when registered with docker, else
+  # privileged) | sysbox | privileged (weaker isolation) | none (no docker).
+  runtime: auto
+  # Docker daemon lanternd manages job containers through. It is never
+  # mounted into jobs.
+  dockerHost: unix:///var/run/docker.sock
+  # Isolated bridge network for job containers (created if missing).
+  network: lantern
+  # Pull-through registry mirror passed to the inner dockerd. "" = none.
+  registryMirror: ""
+  # Hard kill for any runner, whatever the profile says.
+  maxJobDuration: 6h
+  # A runner that never received a job is removed after this.
+  idleTimeout: 15m
+  # Time between SIGTERM and SIGKILL when stopping a runner.
+  stopGrace: 30s
+  # Extra environment for every runner (non-secret).
+  extraEnv: {}
+
+cache:
+  # Warm per-repo caches (inner docker data-root, tool and package caches).
+  enabled: true
+  # Cache directories per repository; each job leases one exclusively.
+  maxLeasesPerRepo: 4
+  # Byte cap across one repository's leases.
+  maxBytesPerRepo: 40Gi
+  # Byte cap across all caches. "" = auto: 50% of the data volume.
+  maxTotalBytes: ""
+  # Leases unused for this long are deleted.
+  ttl: 168h
+  # How often cache garbage collection runs.
+  gcInterval: 10m
+
+# Resource classes a Repository selects with spec.profile. These three are
+# built in; defining one of them here overrides only the fields you set, and
+# a new name inherits unset fields from "default". Limits above the CI cpuset
+# or memoryMax are clamped (with a warning).
+profiles:
+  light:
+    memoryReserve: 1Gi   # counted against memoryBudget at admission
+    memoryLimit: 2Gi     # hard container limit (swap disabled)
+    cpuLimit: 2          # CPU ceiling (CFS quota), not pinned cores
+    diskQuota: 15Gi      # per-job quota on work dir + inner docker
+    pidsLimit: 8192
+    tmpfsSize: ""        # size of a tmpfs /tmp; "" = no tmpfs
+    timeout: 6h          # "" or 0 = runner.maxJobDuration
+  default:
+    memoryReserve: 2Gi
+    memoryLimit: 4Gi
+    cpuLimit: 4
+    diskQuota: 25Gi
+    pidsLimit: 8192
+    tmpfsSize: ""
+    timeout: 6h
+  heavy:
+    memoryReserve: 4Gi
+    memoryLimit: 8Gi
+    cpuLimit: 6
+    diskQuota: 40Gi
+    pidsLimit: 8192
+    tmpfsSize: ""
+    timeout: 6h
+
+breaker:
+  # Consecutive infrastructure failures (never job failures) that open a
+  # repository's circuit breaker.
+  threshold: 3
+  # Wait before each retry; repeated opens walk down the list and stay on the
+  # last step until a job succeeds.
+  backoff: [1m, 5m, 15m, 60m]
+
+alerts:
+  # File holding a Slack incoming-webhook URL. "" = no Slack. The URL is
+  # never logged.
+  slackWebhookFile: ""
+  # Executable run with the alert as JSON on stdin (10s timeout). "" = none.
+  command: ""
+  # Identical alerts (same key) are sent at most once per interval.
+  minInterval: 30m
+
+# Defaults for Repository resources that leave these fields unset.
+defaults:
+  labels: [self-hosted, lantern]
+  maxConcurrentJobs: 8
+  profile: default
+  # How often preflight re-checks each repository.
+  preflightInterval: 6h

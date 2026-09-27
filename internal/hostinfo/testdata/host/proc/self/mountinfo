@@ -1,0 +1,10 @@
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+25 22 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw
+30 25 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot
+40 22 7:0 / /var/lib/lantern rw,relatime shared:30 - xfs /dev/loop0 rw,attr2,inode64,logbufs=8,logbsize=32k,prjquota
+41 22 7:1 / /var/lib/noquota rw,relatime shared:31 - xfs /dev/loop1 rw,attr2,inode64,logbufs=8,logbsize=32k,noquota
+42 22 7:2 / /var/lib/acct rw,relatime - xfs /dev/loop2 rw,attr2,inode64,pqnoenforce
+43 22 0:50 / /mnt/with\040space rw - tmpfs tmpfs rw,size=1024k
+44 22 7:3 / /var/lib/stacked rw - ext4 /dev/loop3 rw
+45 22 7:4 / /var/lib/stacked rw - xfs /dev/loop4 rw,pquota
+garbage line
