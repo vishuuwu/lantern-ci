@@ -1,0 +1,256 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/fastcode/lantern/api/v1alpha1"
+	"github.com/fastcode/lantern/internal/core"
+)
+
+func newStore(t *testing.T, opts Options) (*Store, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := New(context.Background(), path, opts, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { s.Close() })
+	return s, path
+}
+
+func repo(name string) v1alpha1.Repository {
+	r := v1alpha1.Repository{
+		Metadata: v1alpha1.ObjectMeta{Name: name},
+		Spec:     v1alpha1.RepositorySpec{GitHub: "example/" + name, CredentialRef: "cred"},
+	}
+	v1alpha1.Default(&r, v1alpha1.Defaults{})
+	return r
+}
+
+func TestMigrateFromEmptyAndReopen(t *testing.T) {
+	ctx := context.Background()
+	s, path := newStore(t, Options{})
+	v, err := s.SchemaVersion(ctx)
+	require.NoError(t, err)
+	migrations, err := loadMigrations()
+	require.NoError(t, err)
+	require.Equal(t, len(migrations), v)
+
+	_, err = s.UpsertRepository(ctx, repo("a"))
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+
+	// Reopening is a no-op migration and keeps data.
+	s2, err := New(ctx, path, Options{}, nil)
+	require.NoError(t, err)
+	defer s2.Close()
+	_, err = s2.GetRepository(ctx, "a")
+	require.NoError(t, err)
+
+	var mode string
+	require.NoError(t, s2.db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode))
+	require.Equal(t, "wal", mode)
+	var fk int
+	require.NoError(t, s2.db.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fk))
+	require.Equal(t, 1, fk)
+}
+
+func TestRefusesNewerSchema(t *testing.T) {
+	ctx := context.Background()
+	s, path := newStore(t, Options{})
+	_, err := s.db.ExecContext(ctx, `INSERT INTO schema_version (version, applied) VALUES (999, 0)`)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	_, err = New(ctx, path, Options{}, nil)
+	require.ErrorContains(t, err, "newer than this binary")
+}
+
+func TestUpsertGenerationAndStatus(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, Options{})
+
+	r := repo("app")
+	got, err := s.UpsertRepository(ctx, r)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, got.Metadata.Generation)
+	require.NotNil(t, got.Metadata.CreationTimestamp)
+	require.Equal(t, v1alpha1.KindRepo, got.Kind)
+	require.Equal(t, r.Spec, got.Spec)
+
+	st := v1alpha1.RepositoryStatus{Phase: v1alpha1.PhaseReady, RunningJobs: 2}
+	require.NoError(t, s.UpdateStatus(ctx, "app", st))
+
+	// Same spec (status in the input is ignored): generation unchanged.
+	r.Status = v1alpha1.RepositoryStatus{Phase: v1alpha1.PhaseBlocked}
+	r.Metadata.Labels = map[string]string{"team": "x"}
+	got, err = s.UpsertRepository(ctx, r)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, got.Metadata.Generation)
+	require.Equal(t, st, got.Status)
+	require.Equal(t, "x", got.Metadata.Labels["team"])
+
+	// Spec change bumps generation, keeps status.
+	r.Spec.MaxConcurrentJobs = 3
+	got, err = s.UpsertRepository(ctx, r)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got.Metadata.Generation)
+	require.Equal(t, st, got.Status)
+
+	list, err := s.ListRepositories(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+
+	require.ErrorIs(t, s.UpdateStatus(ctx, "missing", st), core.ErrNotFound)
+	_, err = s.GetRepository(ctx, "missing")
+	require.ErrorIs(t, err, core.ErrNotFound)
+	require.ErrorIs(t, s.DeleteRepository(ctx, "missing"), core.ErrNotFound)
+}
+
+func TestRunnersLifecycle(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, Options{RunnerRetention: 2})
+	_, err := s.UpsertRepository(ctx, repo("app"))
+	require.NoError(t, err)
+
+	require.ErrorIs(t, s.PutRunner(ctx, core.RunnerRecord{ID: "x", RepoName: "nope", State: "starting"}), core.ErrNotFound)
+
+	t0 := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 4 {
+		started := t0.Add(time.Duration(i) * time.Minute)
+		require.NoError(t, s.PutRunner(ctx, core.RunnerRecord{
+			ID: fmt.Sprintf("r%d", i), RepoName: "app", State: "busy", TicketMem: 1 << 30,
+			CreatedAt: started, StartedAt: &started, JobName: "test",
+		}))
+	}
+	active, err := s.ListRunners(ctx, true)
+	require.NoError(t, err)
+	require.Len(t, active, 4)
+	require.Equal(t, "r0", active[0].ID)
+	require.Equal(t, t0, *active[0].StartedAt)
+	require.Nil(t, active[0].ExitCode)
+
+	require.NoError(t, s.FinishRunner(ctx, "r0", core.ExitInfo{ExitCode: 0, FinishedAt: t0.Add(time.Hour)}))
+	require.NoError(t, s.FinishRunner(ctx, "r1", core.ExitInfo{ExitCode: 66, Infra: true, Reason: "register failed", FinishedAt: t0.Add(2 * time.Hour)}))
+	require.NoError(t, s.FinishRunner(ctx, "r2", core.ExitInfo{ExitCode: 0, FinishedAt: t0.Add(3 * time.Hour)}))
+	require.ErrorIs(t, s.FinishRunner(ctx, "nope", core.ExitInfo{}), core.ErrNotFound)
+
+	all, err := s.ListRunners(ctx, false)
+	require.NoError(t, err)
+	byID := map[string]core.RunnerRecord{}
+	for _, r := range all {
+		byID[r.ID] = r
+	}
+	// Retention 2: the oldest finished runner (r0) was pruned.
+	require.NotContains(t, byID, "r0")
+	require.Equal(t, StateFailed, byID["r1"].State)
+	require.True(t, byID["r1"].Infra)
+	require.Equal(t, 66, *byID["r1"].ExitCode)
+	require.Equal(t, StateDone, byID["r2"].State)
+	require.Equal(t, "busy", byID["r3"].State)
+
+	active, err = s.ListRunners(ctx, true)
+	require.NoError(t, err)
+	require.Len(t, active, 1)
+
+	// Deleting the repo removes runners but keeps events.
+	require.NoError(t, s.AppendEvent(ctx, core.Event{RepoName: "app", Reason: "Applied", Message: "created"}))
+	require.NoError(t, s.DeleteRepository(ctx, "app"))
+	all, err = s.ListRunners(ctx, false)
+	require.NoError(t, err)
+	require.Empty(t, all)
+	ev, err := s.ListEvents(ctx, "app", 10)
+	require.NoError(t, err)
+	require.Len(t, ev, 1)
+}
+
+func TestEventsRetentionAndOrder(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, Options{EventRetention: 5})
+	base := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 12 {
+		require.NoError(t, s.AppendEvent(ctx, core.Event{
+			Time: base.Add(time.Duration(i) * time.Second), RepoName: "a", Type: core.EventNormal,
+			Reason: "R", Message: fmt.Sprint(i),
+		}))
+	}
+	require.NoError(t, s.AppendEvent(ctx, core.Event{RepoName: "b", Type: core.EventWarning, Reason: "W", Message: "b0"}))
+	require.NoError(t, s.AppendEvent(ctx, core.Event{Reason: "Started", Message: "system"}))
+
+	var n int
+	require.NoError(t, s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE repo = 'a'`).Scan(&n))
+	require.Equal(t, 5, n)
+
+	ev, err := s.ListEvents(ctx, "a", 3)
+	require.NoError(t, err)
+	require.Equal(t, []string{"9", "10", "11"}, messages(ev))
+	require.Equal(t, base.Add(11*time.Second), ev[2].Time)
+
+	all, err := s.ListEvents(ctx, "", 0)
+	require.NoError(t, err)
+	require.Len(t, all, 7)
+	require.Equal(t, "system", all[6].Message)
+	require.Equal(t, core.EventNormal, all[6].Type, "empty type defaults to Normal")
+}
+
+func messages(ev []core.Event) []string {
+	out := make([]string, len(ev))
+	for i, e := range ev {
+		out[i] = e.Message
+	}
+	return out
+}
+
+func TestConcurrentAccess(t *testing.T) {
+	ctx := context.Background()
+	s, path := newStore(t, Options{EventRetention: 50})
+	// A second handle on the same file exercises cross-connection locking
+	// (busy_timeout), as a CLI reading state.db alongside lanternd would.
+	other, err := New(ctx, path, Options{}, nil)
+	require.NoError(t, err)
+	defer other.Close()
+
+	const workers, iterations = 8, 25
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iterations*3)
+	for w := range workers {
+		wg.Go(func() {
+			name := fmt.Sprintf("repo-%d", w%3)
+			for i := range iterations {
+				r := repo(name)
+				r.Spec.MaxConcurrentJobs = i
+				if _, err := s.UpsertRepository(ctx, r); err != nil {
+					errs <- err
+				}
+				if err := s.AppendEvent(ctx, core.Event{RepoName: name, Reason: "Tick", Message: fmt.Sprint(i)}); err != nil {
+					errs <- err
+				}
+				if _, err := other.ListRepositories(ctx); err != nil {
+					errs <- err
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	list, err := s.ListRepositories(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 3)
+	ev, err := s.ListEvents(ctx, "repo-0", 1000)
+	require.NoError(t, err)
+	require.Len(t, ev, 50)
+}
+
+func TestInvalidPath(t *testing.T) {
+	_, err := New(context.Background(), "state.db?mode=memory", Options{}, nil)
+	require.Error(t, err)
+	_, err = New(context.Background(), filepath.Join(t.TempDir(), "missing", "dir", "state.db"), Options{}, nil)
+	require.Error(t, err)
+}
