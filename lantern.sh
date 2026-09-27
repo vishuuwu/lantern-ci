@@ -1312,11 +1312,18 @@ cmd_uninstall() {
 
 # ---------- build / dist ----------
 
+# go_bin finds a Go toolchain: $GO if it resolves, then PATH, then the usual
+# per-user and system install locations (also for the invoking user under sudo).
 go_bin() {
-	if [[ -n "${GO:-}" ]]; then echo "$GO"
-	elif have go; then command -v go
-	elif [[ -x /usr/local/go/bin/go ]]; then echo /usr/local/go/bin/go
-	else die "go not found in PATH (set GO=/path/to/go)"; fi
+	local c home
+	if [[ -n "${GO:-}" ]] && c="$(command -v "$GO" 2>/dev/null)"; then echo "$c"; return; fi
+	if have go; then command -v go; return; fi
+	home="$HOME"
+	if [[ -n "${SUDO_USER:-}" ]]; then home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"; fi
+	for c in /usr/local/go/bin/go "$home/.local/go/bin/go" "$home/go/bin/go" "$home/sdk/go/bin/go"; do
+		if [[ -x "$c" ]]; then echo "$c"; return; fi
+	done
+	die "Go toolchain not found (looked in PATH, /usr/local/go/bin, ~/.local/go/bin); set GO=/path/to/go"
 }
 
 # build_binaries ARCH OUTDIR

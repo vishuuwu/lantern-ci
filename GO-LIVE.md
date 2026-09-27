@@ -16,8 +16,9 @@ sudo deploy/scripts/enable-live-restore.sh   # reloads dockerd config; no contai
 
 ## 2. Install (root)
 ```bash
-make dist                                     # or copy dist/lantern-*.tar.gz to any server
-tar xzf dist/lantern-*.tar.gz -C /tmp && cd /tmp/lantern
+rm -rf dist && make dist \
+  && rm -rf /tmp/lantern && tar xzf dist/lantern-*.tar.gz -C /tmp \
+  && cd /tmp/lantern                           # or copy the tarball to any server
 sudo ./lantern.sh doctor                      # read-only; fix any FAIL
 sudo ./lantern.sh install --with-volume 180Gi --with-sysbox --with-mirror --with-firewall
 sudo lantern up && lantern status
