@@ -76,3 +76,8 @@ Each entry is an Architecture Decision Record (ADR): context → decision → co
 ## ADR-011 · Credentials never leave the control plane
 **Decision:** Tokens are stored with `systemd-creds` (bound to the host key) and referenced by `credentialRef`. Runners only ever receive a single-use JIT config. A GitHub App is preferred, and fine-grained PATs are supported.
 **Consequences:** Compromising a job can't mint runners or read other repos.
+
+## ADR-012 · Learn memory reservations from resident memory, capped at 60% of the budget
+**Context:** Reservations were learned from each runner's cgroup `memory.peak`, which counts page cache. Docker builds fill page cache up to the limit, so lighthouseOS (about 3 GiB of real memory per job) recorded peaks of 5.7–6.1 GiB and reserved 7.3 of a 7.9 GiB budget, starving every other repository.
+**Decision:** The executor samples `anon + shmem + kernel` from the job cgroup's `memory.stat` on every watchdog sweep and on OOM, and keeps the running maximum per runner (`memoryPeakResident`). A repository's reservation is clamp(p90 of its last 10 resident peaks × 1.15, profile reserve, min(limit, 60% of the budget)). Legacy records with only `memoryPeak` are ignored. `memoryPeak` stays for display.
+**Consequences:** Page cache is left to the kernel to reclaim, as the slice's working-set check already assumes. No repository's learned reservation can take more than 60% of the budget, so another job always fits beside it. An explicit profile `memoryReserve` above the cap still applies. A job whose resident memory spikes between sweeps can be under-reserved; the hard limit, not the reservation, still protects the host.

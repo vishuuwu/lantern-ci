@@ -105,6 +105,9 @@ type Options struct {
 	// ExtraEnv is added to every runner; repo env overrides it.
 	ExtraEnv   map[string]string
 	MemoryPeak func(containerID string) (int64, error)
+	// MemoryUsage, when set, replaces MemoryPeak: one read per sample of
+	// memory.peak and of resident (non-reclaimable) memory.
+	MemoryUsage func(containerID string) (peak, resident int64, err error)
 	// Instance scopes every list, event and stop to containers labelled with
 	// it. "" = DefaultInstance.
 	Instance string
@@ -159,9 +162,9 @@ type Executor struct {
 	runtime      string
 	cgroupParent string
 	warnings     []string
-	reported     map[string]struct{} // container IDs whose exit was emitted
-	stopping     map[string]struct{} // runner IDs the watchdog is stopping
-	peaks        map[string]int64    // container ID -> highest memory.peak seen
+	reported     map[string]struct{}  // container IDs whose exit was emitted
+	stopping     map[string]struct{}  // runner IDs the watchdog is stopping
+	peaks        map[string]memSample // container ID -> highest samples seen
 }
 
 var _ core.Executor = (*Executor)(nil)
@@ -235,7 +238,7 @@ func newExecutor(opts Options, api dockerAPI, quota core.Quota, clock Clock, log
 		watchdogInterval: defaultWatchdogInterval,
 		reported:         map[string]struct{}{},
 		stopping:         map[string]struct{}{},
-		peaks:            map[string]int64{},
+		peaks:            map[string]memSample{},
 	}, nil
 }
 

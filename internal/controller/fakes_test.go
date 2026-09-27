@@ -214,7 +214,7 @@ func (s *fakeStore) FinishRunner(_ context.Context, id string, exit core.ExitInf
 	t := exit.FinishedAt
 	code := exit.ExitCode
 	r.FinishedAt, r.ExitCode, r.Infra, r.Reason = &t, &code, exit.Infra, exit.Reason
-	r.MemoryPeak, r.OOMKilled = exit.MemoryPeak, exit.OOMKilled
+	r.MemoryPeak, r.OOMKilled, r.MemoryPeakResident = exit.MemoryPeak, exit.OOMKilled, exit.MemoryPeakResident
 	r.State = "done"
 	if exit.Infra {
 		r.State = "failed"

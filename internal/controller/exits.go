@@ -68,7 +68,7 @@ func (c *Controller) handleExit(ex core.ExitInfo) {
 			}
 			// An idle runner's peak says nothing about the repo's jobs.
 			if r.state == stateBusy || r.jobName != "" {
-				rs.addPeakLocked(ex.MemoryPeak)
+				rs.addPeakLocked(ex.MemoryPeakResident)
 			}
 			if p, err := c.profileFor(rs.repo); err == nil {
 				eff = c.effectiveProfileLocked(rs, p)
@@ -295,13 +295,23 @@ func oomMessage(repo string, r *runner, ex core.ExitInfo, eff core.Profile) stri
 		limit = eff.MemoryLimit
 	}
 	var b strings.Builder
-	if ex.MemoryPeak > 0 {
-		fmt.Fprintf(&b, "%s was killed at %s", job, config.FormatBytes(ex.MemoryPeak))
-	} else {
+	var details []string
+	switch {
+	case ex.MemoryPeakResident > 0:
+		fmt.Fprintf(&b, "%s was killed at %s resident", job, config.FormatBytes(ex.MemoryPeakResident))
+		if ex.MemoryPeak > 0 {
+			details = append(details, config.FormatBytes(ex.MemoryPeak)+" with page cache")
+		}
+	case ex.MemoryPeak > 0:
+		fmt.Fprintf(&b, "%s was killed at %s with page cache", job, config.FormatBytes(ex.MemoryPeak))
+	default:
 		fmt.Fprintf(&b, "%s was killed (peak unknown)", job)
 	}
 	if limit > 0 {
-		fmt.Fprintf(&b, " (limit %s)", config.FormatBytes(limit))
+		details = append(details, "limit "+config.FormatBytes(limit))
+	}
+	if len(details) > 0 {
+		fmt.Fprintf(&b, " (%s)", strings.Join(details, ", "))
 	}
 	b.WriteString(" by the out-of-memory killer")
 	if eff.MemoryReserve > 0 {

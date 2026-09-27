@@ -113,7 +113,7 @@ func serve(ctx context.Context, configPath string) error {
 		IdleTimeout:    cfg.Runner.IdleTimeout,
 		MaxJobDuration: cfg.Runner.MaxJobDuration,
 		ExtraEnv:       cfg.Runner.ExtraEnv,
-		MemoryPeak:     res.probe.ContainerMemoryPeak,
+		MemoryUsage:    res.probe.ContainerMemoryUsage,
 		Instance:       cfg.Instance,
 	}, quota, nil, logger.With("component", "executor"))
 	if err != nil {

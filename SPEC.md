@@ -71,7 +71,7 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
 - **Container labels:** `dev.lantern.managed=true`, `dev.lantern.runner=<id>`, `dev.lantern.repo=<repoName>`, `dev.lantern.lease=<leaseID>`, `dev.lantern.created=<unix>`, `dev.lantern.instance=<config instance>`. A daemon lists, watches, stops and adopts only containers of its own instance; a container without the instance label belongs to `default`.
 - **Limits:**
   - `--cgroup-parent=<slice>`, `--memory=MemoryLimit`, `--memory-swap=MemoryLimit`, `--memory-reservation=MemoryReserve`
-  - MemoryLimit defaults to `resources.memoryMax` (burstable); MemoryReserve is the profile's, raised to the repository's learned reservation
+  - MemoryLimit defaults to `resources.memoryMax` (burstable); MemoryReserve is the profile's, raised to the repository's learned reservation: clamp(p90 of the last 10 jobs' resident peaks (anon + shmem + kernel from `memory.stat`, no page cache) × 1.15, profile reserve, min(MemoryLimit, 60% of the budget)) (ADR-012)
   - `--cpus=CPULimit`, `--cpuset-cpus=<resources.cpus>`, `--pids-limit`
   - `--oom-score-adj`, ulimit nofile 1048576
   - `/tmp` as tmpfs when TmpfsSize > 0

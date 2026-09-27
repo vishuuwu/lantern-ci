@@ -74,7 +74,10 @@ type ExitInfo struct {
 	Reason      string
 	FinishedAt  time.Time
 	MemoryPeak  int64
-	LastPhase   string
+	// MemoryPeakResident is the highest anon+shmem+kernel memory sampled
+	// (no page cache); 0 = unknown.
+	MemoryPeakResident int64
+	LastPhase          string
 }
 
 // Lease is an exclusive warm-cache directory.
@@ -364,7 +367,9 @@ type RunnerRecord struct {
 	// completion arrives.
 	JobResult  string `json:"jobResult,omitempty"`
 	MemoryPeak int64  `json:"memoryPeak,omitempty"`
-	OOMKilled  bool   `json:"oomKilled,omitempty"`
+	// MemoryPeakResident excludes page cache; reservations are learned from it.
+	MemoryPeakResident int64 `json:"memoryPeakResident,omitempty"`
+	OOMKilled          bool  `json:"oomKilled,omitempty"`
 }
 
 type EventType string

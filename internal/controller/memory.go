@@ -10,11 +10,16 @@ import (
 )
 
 // Jobs may burst past their profile's reserve, so each repo reserves
-// clamp(p90 of its last peakWindow job peaks × peakHeadroom, reserve, ceiling).
+// clamp(p90 of its last peakWindow resident job peaks × peakHeadroom, reserve,
+// ceiling). Resident peaks exclude page cache, which the kernel reclaims under
+// pressure. The ceiling holds a learned reserve to learnedBudgetShare of the
+// budget so one repo can never block every other; a larger profile reserve
+// still applies.
 const (
-	peakWindow     = 10
-	peakPercentile = 0.9
-	peakHeadroom   = 1.2
+	peakWindow         = 10
+	peakPercentile     = 0.9
+	peakHeadroom       = 1.15
+	learnedBudgetShare = 0.6
 )
 
 // percentile is the nearest-rank q-quantile of vals (0 when empty).
@@ -39,13 +44,14 @@ func learnedReserve(peaks []int64, floor, ceiling int64) int64 {
 	return max(v, floor)
 }
 
-// reserveCeiling never exceeds the budget: a larger reserve is never admitted.
+// reserveCeiling bounds a learned reserve by the job's limit and by
+// learnedBudgetShare of the budget.
 func (c *Controller) reserveCeiling(p core.Profile) int64 {
 	ceiling := p.MemoryLimit
 	if ceiling <= 0 {
 		ceiling = c.set.MemoryMax
 	}
-	if b := c.set.MemoryBudget; b > 0 && (ceiling <= 0 || b < ceiling) {
+	if b := int64(float64(c.set.MemoryBudget) * learnedBudgetShare); b > 0 && (ceiling <= 0 || b < ceiling) {
 		ceiling = b
 	}
 	return ceiling
@@ -77,14 +83,14 @@ func (c *Controller) seedPeaks(ctx context.Context) {
 		return
 	}
 	finished := slices.DeleteFunc(records, func(r core.RunnerRecord) bool {
-		return r.FinishedAt == nil || r.MemoryPeak <= 0 || r.JobName == ""
+		return r.FinishedAt == nil || r.MemoryPeakResident <= 0 || r.JobName == ""
 	})
 	slices.SortStableFunc(finished, func(a, b core.RunnerRecord) int { return a.FinishedAt.Compare(*b.FinishedAt) })
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, r := range finished {
 		if rs := c.repos[r.RepoName]; rs != nil {
-			rs.addPeakLocked(r.MemoryPeak)
+			rs.addPeakLocked(r.MemoryPeakResident)
 		}
 	}
 	for _, rs := range c.repos {

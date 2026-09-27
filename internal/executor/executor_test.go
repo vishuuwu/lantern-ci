@@ -916,7 +916,7 @@ func TestMemoryPeakSampledWhileRunning(t *testing.T) {
 	waitFor(t, "oom event sampled", func() bool {
 		h.e.mu.Lock()
 		defer h.e.mu.Unlock()
-		return h.e.peaks[oom.ContainerID] == 4080218931
+		return h.e.peaks[oom.ContainerID].peak == 4080218931
 	})
 	fp.set(oom.ContainerID, 0, false)
 	stream.msgs <- h.docker.exit(oom.ContainerID, 137, true)
@@ -933,6 +933,82 @@ func TestMemoryPeakSampledWhileRunning(t *testing.T) {
 	h.e.mu.Lock()
 	defer h.e.mu.Unlock()
 	require.Empty(t, h.e.peaks, "samples are dropped once the exit is reported")
+}
+
+type fakeUsage struct {
+	mu      sync.Mutex
+	samples map[string]memSample // absent = cgroup gone
+}
+
+func (f *fakeUsage) read(id string) (int64, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.samples[id]
+	if !ok {
+		return 0, 0, errors.New("cgroup not found")
+	}
+	return v.peak, v.resident, nil
+}
+
+func (f *fakeUsage) set(id string, peak, resident int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.samples[id] = memSample{peak, resident}
+}
+
+func (f *fakeUsage) gone(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.samples, id)
+}
+
+// TestResidentPeakSampledWhileRunning: the resident peak is the running max
+// of every sweep and the OOM sample, independent of memory.peak, which
+// includes page cache.
+func TestResidentPeakSampledWhileRunning(t *testing.T) {
+	fu := &fakeUsage{samples: map[string]memSample{}}
+	h := newHarness(t, func(o *Options) {
+		o.MemoryUsage = fu.read
+		o.MemoryPeak = func(string) (int64, error) { return 1 << 40, nil }
+	})
+	stream := newFakeStream()
+	h.docker.streams <- stream
+	ctx := context.Background()
+
+	build, err := h.e.Start(ctx, testSpec("lnt-demo-000000r1"))
+	require.NoError(t, err)
+	oom, err := h.e.Start(ctx, testSpec("lnt-demo-000000r2"))
+	require.NoError(t, err)
+
+	fu.set(build.ContainerID, 6<<30, 2<<30)
+	fu.set(oom.ContainerID, 1<<30, 1<<30)
+	require.NoError(t, h.e.sweep(ctx))
+	fu.set(build.ContainerID, 6<<30, 3<<30)
+	require.NoError(t, h.e.sweep(ctx))
+	fu.set(build.ContainerID, 6<<30, 1<<30)
+	require.NoError(t, h.e.sweep(ctx))
+
+	runExecutor(t, h)
+
+	fu.gone(build.ContainerID)
+	stream.msgs <- h.docker.exit(build.ContainerID, 0, false)
+	info := recvExit(t, h)
+	require.Equal(t, int64(6<<30), info.MemoryPeak)
+	require.Equal(t, int64(3<<30), info.MemoryPeakResident, "max over sweeps, never lowered")
+
+	fu.set(oom.ContainerID, 4<<30, 4<<30-1<<20)
+	stream.msgs <- events.Message{Type: events.ContainerEventType, Action: events.ActionOOM,
+		Actor: events.Actor{ID: oom.ContainerID, Attributes: map[string]string{LabelRunner: oom.ID}}}
+	waitFor(t, "oom event sampled", func() bool {
+		h.e.mu.Lock()
+		defer h.e.mu.Unlock()
+		return h.e.peaks[oom.ContainerID].resident == 4<<30-1<<20
+	})
+	fu.gone(oom.ContainerID)
+	stream.msgs <- h.docker.exit(oom.ContainerID, 137, true)
+	info = recvExit(t, h)
+	require.Equal(t, int64(4<<30-1<<20), info.MemoryPeakResident)
+	require.Equal(t, int64(4<<30), info.MemoryPeak)
 }
 
 func TestPhasesLast(t *testing.T) {

@@ -88,8 +88,9 @@ func (e *Executor) watch(ctx context.Context, connected func()) error {
 			case events.ActionDie:
 				e.emitExit(ctx, m.Actor.ID, m.Actor.Attributes)
 			case events.ActionOOM:
-				peak := e.samplePeak(m.Actor.ID)
-				e.logger.Warn("runner hit its memory limit", "runner", m.Actor.Attributes[LabelRunner], "container", shortID(m.Actor.ID), "memoryPeak", peak)
+				s := e.sampleMemory(m.Actor.ID)
+				e.logger.Warn("runner hit its memory limit", "runner", m.Actor.Attributes[LabelRunner], "container", shortID(m.Actor.ID),
+					"memoryPeak", s.peak, "memoryPeakResident", s.resident)
 			}
 		}
 	}
@@ -160,7 +161,7 @@ func (e *Executor) emitExit(ctx context.Context, containerID string, attrs map[s
 	e.mu.Unlock()
 
 	e.logger.Info("runner exited", "runner", info.ID, "repo", info.RepoName, "exitCode", info.ExitCode,
-		"oomKilled", info.OOMKilled, "reason", info.Reason, "infra", info.Infra, "memoryPeak", info.MemoryPeak, "lastPhase", info.LastPhase)
+		"oomKilled", info.OOMKilled, "reason", info.Reason, "infra", info.Infra, "memoryPeak", info.MemoryPeak, "memoryPeakResident", info.MemoryPeakResident, "lastPhase", info.LastPhase)
 	select {
 	case e.exits <- info:
 	case <-ctx.Done():
@@ -213,7 +214,8 @@ func (e *Executor) exitInfo(ctx context.Context, containerID string, attrs map[s
 	}
 	info.LastPhase = ph.last()
 	// The cgroup is usually gone by now; earlier samples remain.
-	info.MemoryPeak = e.samplePeak(containerID)
+	s := e.sampleMemory(containerID)
+	info.MemoryPeak, info.MemoryPeakResident = s.peak, s.resident
 	info.Reason, info.Infra = classify(exitFacts{
 		ExitCode:     info.ExitCode,
 		OOMKilled:    info.OOMKilled,
@@ -257,7 +259,7 @@ func (e *Executor) sweep(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		e.samplePeak(c.ID)
+		e.sampleMemory(c.ID)
 		timeout, _ := strconv.ParseInt(c.Labels[LabelTimeout], 10, 64)
 		ph, err := readPhases(filepath.Join(e.jobDir(h.ID), metaDir, phaseFile))
 		if err != nil {
@@ -281,22 +283,31 @@ func (e *Executor) sweep(ctx context.Context) error {
 	return nil
 }
 
-// samplePeak records containerID's memory.peak and returns the highest seen.
-func (e *Executor) samplePeak(containerID string) int64 {
-	var v int64
+type memSample struct{ peak, resident int64 }
+
+// sampleMemory records containerID's memory.peak and resident memory and
+// returns the highest of each seen.
+func (e *Executor) sampleMemory(containerID string) memSample {
+	var v memSample
 	var err error
-	if e.opts.MemoryPeak != nil {
-		v, err = e.opts.MemoryPeak(containerID)
+	switch {
+	case e.opts.MemoryUsage != nil:
+		v.peak, v.resident, err = e.opts.MemoryUsage(containerID)
+	case e.opts.MemoryPeak != nil:
+		v.peak, err = e.opts.MemoryPeak(containerID)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if _, done := e.reported[containerID]; done {
-		return 0
+		return memSample{}
 	}
-	if err == nil && v > e.peaks[containerID] {
-		e.peaks[containerID] = v
+	cur := e.peaks[containerID]
+	if err == nil {
+		cur.peak = max(cur.peak, v.peak)
+		cur.resident = max(cur.resident, v.resident)
+		e.peaks[containerID] = cur
 	}
-	return e.peaks[containerID]
+	return cur
 }
 
 // overdue returns the reason a runner should be stopped now, or "".

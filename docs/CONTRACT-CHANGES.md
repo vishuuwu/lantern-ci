@@ -76,3 +76,11 @@ Additive changes to the frozen contracts (`api/v1alpha1`, `internal/config/confi
 - **internal/config:** `Config.Instance` (`instance`, default `default`, a DNS label) → `Resolved.Instance`; `lanternd config resolve --json` gains `instance` (additive).
 - **internal/executor:** `Options.Instance`, `LabelInstance` (`dev.lantern.instance`), `DefaultInstance`. Every runner carries the label; `List`, the event stream, the watchdog sweep, reconcile and `Stop`/`Remove` ignore containers of other instances. Unlabelled (pre-upgrade) containers belong to `default`, so an upgraded daemon still adopts them.
 - **Why:** a second daemon (the e2e suite) on the same docker host must not be seen, reaped or stopped by production, and vice versa.
+
+## Resident memory peaks (ADR-012)
+- **Added by:** memory reservation fix (lighthouseos reserved 7.3 of a 7.9 GiB budget from page-cache-inflated peaks).
+- **internal/core:** `ExitInfo.MemoryPeakResident` and `RunnerRecord.MemoryPeakResident` (`memoryPeakResident`, bytes): the highest anon + shmem + kernel memory sampled while the runner ran; 0 = unknown.
+- **internal/store:** migration `0004_memory_peak_resident.sql` adds `runners.memory_peak_resident`; `FinishRunner` sets it and `PutRunner` never lowers it.
+- **internal/hostinfo:** `Probe.ContainerMemoryUsage(containerID) (peak, resident int64, err error)` and `ResidentMemory(memoryStat []byte)`.
+- **executor.Options.MemoryUsage** (`func(containerID) (peak, resident int64, err error)`), wired to `hostinfo.Probe.ContainerMemoryUsage`; when set it replaces `MemoryPeak`, which is kept.
+- **Controller behaviour:** the learned reservation is clamp(p90 of the last 10 resident peaks × 1.15, profile reserve, min(limit, 60% of the budget)). Records with only `memoryPeak` no longer count. The `JobOOMKilled` event reports the resident peak, then the peak with page cache.
