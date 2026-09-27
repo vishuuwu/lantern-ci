@@ -1,0 +1,99 @@
+# Lantern build spec (for implementers)
+
+Going live? See `GO-LIVE.md`. Read first: `PLAN.md` (what and why), `DECISIONS.md` (ADRs), then the frozen contracts:
+- `api/v1alpha1/types.go`: the Repository resource
+- `internal/config/config.go`: daemon config (lantern.yaml)
+- `internal/core/core.go`: every interface between packages and which package owns it
+
+The contracts are **frozen**. If you really need a change, make the smallest *additive* change, such as a new field or method, and record it in `docs/CONTRACT-CHANGES.md` with the reason. Never rename or remove anything.
+
+## Toolchain and module
+- Go 1.27 is installed at `/home/bishal/.local/go/bin`. Run `export PATH=/home/bishal/.local/go/bin:$PATH`.
+- The module is `github.com/fastcode/lantern`, rooted at `/home/bishal/lantern-ci`.
+- Dependencies are already downloaded and pinned in `internal/tools/deps.go`:
+  - `actions/scaleset`
+  - docker client
+  - `modernc.org/sqlite` (pure Go, no cgo)
+  - `sigs.k8s.io/yaml`
+  - `rhysd/actionlint` (use it as a library)
+  - prometheus `client_golang`
+  - cobra
+  - `x/sys/unix`
+  - `golang-jwt`
+  - testify
+- **Never run `go mod tidy`.** Other sessions are editing in parallel and tidy would break them. If you need a new dependency, run `go get pkg@version` only.
+- Build check for your own packages: `go build ./... && go vet ./internal/<yours>/... && go test ./internal/<yours>/...`. Other packages may not compile yet while their authors work on them. Only your own packages must build and pass.
+
+## Generic by construction
+- Hardcode nothing that belongs to one host or one repo: no hostnames, users, paths under /home, repo names or core numbers.
+- Every value comes from `config.Config` (defaulted or derived from host facts) or from the Repository spec.
+- Paths default under `DataDir`, `/etc/lantern` and `/run/lantern`, and all of them can be overridden.
+
+## Data directory layout (shared by executor, cache and fsquota)
+```
+<DataDir>/
+  state.db                       SQLite (internal/store)
+  jobs/<runnerID>/               one per runner, quota = profile.DiskQuota
+     work/    -> /home/runner/_work
+     docker/  -> /var/lib/docker (only when no cache lease)
+     meta/    -> /lantern        (phase file, written by the entrypoint)
+  cache/<repoName>/<leaseID>/    one per lease, quota = cache max bytes / leases
+     docker/     -> /var/lib/docker
+     toolcache/  -> /opt/hostedtoolcache
+     home/       -> /home/runner/.cache
+     .lease      JSON: {id, repo, created, lastUsed, inUse, bytes}
+```
+- Runner IDs look like `lnt-<repoName, max 20 chars>-<8 hex>`. They are DNS-safe and are also the GitHub runner name.
+
+## Runner container protocol (executor ⇄ images/runner entrypoint)
+- **Environment passed in:**
+  - `ACTIONS_RUNNER_INPUT_JITCONFIG` (the JIT config; never log it)
+  - `LANTERN_RUNNER_ID`
+  - `LANTERN_DOCKERD=1|0` (start an inner dockerd)
+  - `LANTERN_REGISTRY_MIRROR` (optional)
+  - `LANTERN_DOCKERD_ARGS` (optional)
+  - plus repo `spec.env` and `runner.extraEnv`
+- **Phase file:** the entrypoint appends `/lantern/phase` lines, each formatted as `<unix-ts> <phase> [detail]`. Phases are `boot`, `dockerd-ready`, `runner-start`, `job-start`, `job-done`, `exit <code>`.
+- **Exit codes:**
+
+  | Code | Meaning | Infra? |
+  |---|---|---|
+  | 0 | runner finished its job, whatever the job's result | no |
+  | 64 | bad config or environment | yes |
+  | 65 | dockerd failed to start within 60s | yes |
+  | 66 | runner failed to register or connect | yes |
+  | 67 | out of disk | yes |
+  | any other non-zero code, or OOMKilled | failure; the executor decides | yes, if `job-start` was never reached |
+
+- **Container labels:** `dev.lantern.managed=true`, `dev.lantern.runner=<id>`, `dev.lantern.repo=<repoName>`, `dev.lantern.lease=<leaseID>`, `dev.lantern.created=<unix>`.
+- **Limits:**
+  - `--cgroup-parent=<slice>`, `--memory=MemoryLimit`, `--memory-swap=MemoryLimit`, `--memory-reservation=MemoryReserve`
+  - `--cpus=CPULimit`, `--cpuset-cpus=<resources.cpus>`, `--pids-limit`
+  - `--oom-score-adj`, ulimit nofile 1048576
+  - `/tmp` as tmpfs when TmpfsSize > 0
+- **Never** mount the host docker socket.
+- **Runtime:**
+  - `sysbox-runc` → no privileged flag.
+  - `privileged` → `--privileged` (a fallback; a warning appears in status).
+  - `none` → no inner dockerd.
+
+## Conventions
+- **Logging:** `log/slog`. Loggers come from the constructor; don't use a global. Never log tokens, the JIT config or private keys.
+- **Errors:** wrap with `%w`, with enough context to act on. No panics outside `main`.
+- **Context:** every blocking call takes a `ctx`.
+- **Constructors:** `New(cfg ..., deps ..., logger *slog.Logger)`, returning a concrete type that satisfies the core interface. Add `var _ core.X = (*T)(nil)`.
+- **Tests:** table-driven, `testify/require`, with hermetic fakes. No network calls. No docker calls unless behind the `//go:build integration` tag. Tests that touch docker must label everything `dev.lantern.test=1` and clean up after themselves. This host runs production.
+- **Comments:** package doc plus comments on non-obvious *why*. No banner comments.
+- **Host safety:** you must not run sudo, stop or restart services, prune docker globally, or touch anything outside `/home/bishal/lantern-ci` and your scratch dirs. Anything that needs root goes into `deploy/` scripts for the operator to run later.
+
+## Metrics names (prometheus, namespace `lantern_`)
+- `runners{repo,state}`
+- `admission_denials_total{reason}`
+- `memory_reserved_bytes`, `memory_budget_bytes`
+- `disk_used_ratio`
+- `psi_some_avg10{resource}`
+- `breaker_open{repo}`
+- `jobs_total{repo,result}`
+- `job_duration_seconds{repo}`
+- `queue_wait_seconds{repo}`
+- `cache_bytes{repo}`, `cache_hits_total{repo}`
