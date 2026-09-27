@@ -1,0 +1,38 @@
+Name:          fresh
+Labels:        <none>
+Annotations:   <none>
+API Version:   lantern.dev/v1alpha1
+Kind:          Repository
+Generation:    1
+Created:       2026-09-27T11:59:50Z (10s ago)
+Spec:
+  GitHub:                acme/fresh
+  Credential:            pat
+  Runner Labels:         <none>
+  Runner Group:          <none>
+  Profile:               <none>
+  Max Concurrent Jobs:   <daemon default>
+  Image:                 <daemon default>
+  Fork Policy:           <none>
+  Cache:                 enabled, max leases <daemon default>, max size <daemon default>
+  Canary:                passive
+  Cutover Variable:      <none>
+  Ignored Jobs:          <none>
+  Env:                   <none>
+  Suspend:               false
+Status:
+  Phase:                 Pending
+  Observed Generation:   0
+  Running Jobs:          0
+  Pending Jobs:          0
+  Cutover Active:        false
+  Last Job:              <never>
+  Last Preflight:        <never>
+Conditions:
+  <none>
+Findings:
+  <none>
+Runners:
+  <none>
+Events:
+  <none>

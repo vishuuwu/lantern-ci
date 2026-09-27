@@ -1,0 +1,5 @@
+AGE   TYPE      REPO        REASON            MESSAGE
+7d    Normal    notetaker   Applied           Repository created.
+40m   Warning   notetaker   InfraFailure      Runner lnt-notetaker-9f8e7d6c exited 66: runner failed to register.
+90s   Warning   notetaker   PreflightFailed   WorkflowsCompatible: 1 job would queue forever.
+1s    Normal    <system>    Started           lanternd started.

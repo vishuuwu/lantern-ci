@@ -1,0 +1,21 @@
+Name:     notetaker
+GitHub:   acme/notetaker
+Phase:    Blocked
+Conditions:
+  TYPE                  STATUS   REASON           AGE   MESSAGE
+  CredentialValid       True     TokenValid       7d    Fine-grained token, expires in 5 days.
+  RepoAccessible        True     Accessible       7d    Private repository, default branch main.
+  WorkflowsCompatible   False    UnservedLabels   90s   1 job would queue forever.
+  Ready                 False    Blocked          90s   WorkflowsCompatible is False.
+Findings:
+  Errors (1):
+    [WorkflowsCompatible/UnservedLabel] ci.yml:40 job e2e-gpu
+      runs-on [self-hosted, gpu] matches no runner; the job will queue for 24h.
+      Fix: Add gpu to spec.labels, or add "ci.yml:e2e-gpu" to spec.ignoreJobs.
+  Warnings (1):
+    [CredentialValid/TokenExpiresSoon]
+      The token expires 2026-10-02.
+      Fix: Rotate it and run `lanternctl creds set notetaker-pat --pat-stdin`.
+  Info (1):
+    [WorkflowsCompatible/HostedLabel] lint.yml:8 job lint
+      runs-on ubuntu-latest stays on GitHub.
