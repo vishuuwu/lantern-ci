@@ -85,6 +85,30 @@ type RepositorySpec struct {
 	Cutover CutoverSpec `json:"cutover,omitempty"`
 	// Suspend stops accepting new jobs (running jobs finish). Like k8s suspend.
 	Suspend bool `json:"suspend,omitempty"`
+	// Jobs selects which Lantern-compatible jobs this repository accepts.
+	// Empty (no Run, no Known) accepts every job offered, as before.
+	Jobs JobsSpec `json:"jobs,omitempty"`
+}
+
+// NewJobsPolicy decides jobs that were not known when the selection in
+// JobsSpec was made (added to a workflow later).
+type NewJobsPolicy string
+
+const (
+	NewJobsAuto   NewJobsPolicy = "auto" // default: accept new jobs
+	NewJobsManual NewJobsPolicy = "manual"
+)
+
+// JobsSpec is the per-job selection made during onboarding. Keys have the
+// form "workflow-file.yml:job-id".
+type JobsSpec struct {
+	// NewJobs decides jobs not listed in Known (added to a workflow later).
+	NewJobs NewJobsPolicy `json:"newJobs,omitempty"`
+	// Run lists "workflow-file.yml:job-id" keys Lantern accepts.
+	Run []string `json:"run,omitempty"`
+	// Known lists every Lantern-compatible key that existed when the
+	// selection was made, so an unticked job can be told apart from a new one.
+	Known []string `json:"known,omitempty"`
 }
 
 type CacheSpec struct {
@@ -124,6 +148,39 @@ type RepositoryStatus struct {
 	LastPreflight  *time.Time `json:"lastPreflight,omitempty"`
 	TokenExpiresAt *time.Time `json:"tokenExpiresAt,omitempty"`
 	CutoverActive  bool       `json:"cutoverActive,omitempty"`
+	// Jobs is every job preflight found in the workflows, with where it
+	// runs. Kept from the last preflight that could read the workflows.
+	Jobs []JobInfo `json:"jobs,omitempty"`
+	// NewJobs lists Lantern-compatible job keys absent from spec.jobs.known
+	// (added to a workflow after the selection was made). Empty when no
+	// selection was made.
+	NewJobs []string `json:"newJobs,omitempty"`
+}
+
+// Job classes reported in JobInfo.Class.
+const (
+	JobClassLantern    = "lantern"    // runs-on selects Lantern's labels
+	JobClassHosted     = "hosted"     // GitHub-hosted (ubuntu-latest, ...)
+	JobClassElsewhere  = "elsewhere"  // other self-hosted runners serve it
+	JobClassUnserved   = "unserved"   // needs self-hosted labels nobody serves
+	JobClassUnresolved = "unresolved" // runs-on cannot be evaluated
+	JobClassIgnored    = "ignored"    // listed in spec.ignoreJobs
+)
+
+// JobInfo describes one workflow job as preflight sees it. It mirrors
+// core.JobInfo (same JSON) so this package needs no core import.
+type JobInfo struct {
+	Key      string   `json:"key"`      // "ci.yml:tests"
+	Workflow string   `json:"workflow"` // "ci.yml"
+	JobID    string   `json:"jobID"`
+	Name     string   `json:"name"`     // display name ("" = JobID)
+	RunsOn   []string `json:"runsOn"`   // resolved labels, or the raw expression
+	Class    string   `json:"class"`    // see JobClass* constants
+	Deploy   bool     `json:"deploy"`   // looks like a deploy job
+	Triggers []string `json:"triggers"` // on: events of the workflow
+	Message  string   `json:"message"`  // one line for humans
+	Fix      string   `json:"fix,omitempty"`
+	Snippet  string   `json:"snippet,omitempty"` // hosted only: the one-line runs-on change
 }
 
 type Phase string

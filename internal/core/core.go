@@ -16,6 +16,7 @@
 //	Store             internal/store
 //	Alerter           internal/alert
 //	Control           internal/controller (consumed by internal/api)
+//	ConsoleControl    internal/controller (consumed by internal/console)
 package core
 
 import (
@@ -245,21 +246,21 @@ type GitHub interface {
 }
 
 type RepoInfo struct {
-	FullName      string
-	Private       bool
-	Visibility    string
-	DefaultBranch string
-	Archived      bool
-	Fork          bool
-	Owner         string
-	OwnerIsOrg    bool
+	FullName      string `json:"fullName"`
+	Private       bool   `json:"private"`
+	Visibility    string `json:"visibility"`
+	DefaultBranch string `json:"defaultBranch"`
+	Archived      bool   `json:"archived"`
+	Fork          bool   `json:"fork"`
+	Owner         string `json:"owner"`
+	OwnerIsOrg    bool   `json:"ownerIsOrg"`
 }
 
 type TokenInfo struct {
-	Kind       string // "classic-pat" | "fine-grained-pat" | "app"
-	Scopes     []string
-	ExpiresAt  *time.Time
-	RateRemain int
+	Kind       string     `json:"kind"` // "classic-pat" | "fine-grained-pat" | "app"
+	Scopes     []string   `json:"scopes,omitempty"`
+	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+	RateRemain int        `json:"rateRemain"`
 }
 
 type ActionsPolicy struct {
@@ -290,6 +291,30 @@ type PreflightResult struct {
 	Findings   []v1alpha1.Finding
 	Token      TokenInfo
 	Repo       RepoInfo
+	// Jobs lists every workflow job and where it runs. nil means the
+	// workflows could not be read (keep the last known list); an empty,
+	// non-nil slice means there are no jobs.
+	Jobs []JobInfo
+	// Labels are the labels the workflows were checked against. When the
+	// repository has no spec.labels (onboarding preview), preflight infers
+	// them from the workflows; nil when the workflows were not read.
+	Labels []string
+}
+
+// JobInfo describes one workflow job as preflight sees it. Class is one of
+// v1alpha1.JobClass*. v1alpha1.JobInfo has the same JSON.
+type JobInfo struct {
+	Key      string   `json:"key"`      // "ci.yml:tests"
+	Workflow string   `json:"workflow"` // "ci.yml"
+	JobID    string   `json:"jobID"`
+	Name     string   `json:"name"`     // display name ("" = JobID)
+	RunsOn   []string `json:"runsOn"`   // resolved labels, or the raw expression
+	Class    string   `json:"class"`    // lantern | hosted | elsewhere | unserved | unresolved | ignored
+	Deploy   bool     `json:"deploy"`   // looks like a deploy job (name/file contains deploy or release, or uses environment:)
+	Triggers []string `json:"triggers"` // on: events of the workflow
+	Message  string   `json:"message"`  // one line for humans
+	Fix      string   `json:"fix,omitempty"`
+	Snippet  string   `json:"snippet,omitempty"` // hosted only: the one-line runs-on change
 }
 
 // Store persists desired state, status, runners and events.
@@ -335,6 +360,10 @@ type RunnerRecord struct {
 	ExitCode    *int       `json:"exitCode,omitempty"`
 	Infra       bool       `json:"infra"`
 	Reason      string     `json:"reason,omitempty"`
+	// JobResult is GitHub's lower-cased conclusion from JobCompleted
+	// ("succeeded", "failed", "canceled", "skipped", ...); "" until the
+	// completion arrives.
+	JobResult string `json:"jobResult,omitempty"`
 }
 
 type EventType string
@@ -393,4 +422,50 @@ type SystemStatus struct {
 	Cache     map[string]int64        `json:"cache"`
 	Runtime   string                  `json:"runtime"` // resolved runner runtime
 	Warnings  []string                `json:"warnings,omitempty"`
+	// ConsoleURL is where the web console listens ("" = disabled).
+	ConsoleURL string `json:"consoleURL,omitempty"`
+}
+
+// ConsoleControl is the control plane used by the web console
+// (internal/console). It extends Control with the onboarding and per-repo
+// actions the console offers; internal/controller implements it.
+type ConsoleControl interface {
+	Control
+	// Preview runs preflight for a repository that is not stored, with an
+	// in-memory credential when req.Token is set. Nothing is persisted.
+	Preview(ctx context.Context, req PreviewRequest) (PreviewResult, error)
+	// SetRepoToken replaces the PAT of repository name and re-runs preflight.
+	SetRepoToken(ctx context.Context, name, token string) (v1alpha1.Repository, error)
+	// Suspend and Resume set spec.suspend.
+	Suspend(ctx context.Context, name string) (v1alpha1.Repository, error)
+	Resume(ctx context.Context, name string) (v1alpha1.Repository, error)
+	// RepoRunners returns up to limit runner records of one repository,
+	// newest first, finished ones included (limit <= 0: all).
+	RepoRunners(ctx context.Context, name string, limit int) ([]RunnerRecord, error)
+	// PatchJobs replaces spec.jobs.
+	PatchJobs(ctx context.Context, name string, jobs v1alpha1.JobsSpec) (v1alpha1.Repository, error)
+}
+
+// PreviewRequest is a dry-run onboarding request.
+type PreviewRequest struct {
+	// URL is "https://github.com/o/r", "github.com/o/r" or "o/r".
+	URL string `json:"url"`
+	// Token is a PAT used in memory only. Either Token or CredentialRef.
+	Token         string `json:"token,omitempty"`
+	CredentialRef string `json:"credentialRef,omitempty"`
+	// Labels to check against; empty means infer them from the workflows.
+	Labels []string `json:"labels,omitempty"`
+}
+
+// PreviewResult is what onboarding would find.
+type PreviewResult struct {
+	GitHub          string               `json:"github"`
+	GitHubURL       string               `json:"githubURL"`
+	SuggestedName   string               `json:"suggestedName"`
+	SuggestedLabels []string             `json:"suggestedLabels"`
+	Repo            RepoInfo             `json:"repo"`
+	Token           TokenInfo            `json:"token"`
+	Conditions      []v1alpha1.Condition `json:"conditions"`
+	Findings        []v1alpha1.Finding   `json:"findings"`
+	Jobs            []JobInfo            `json:"jobs"`
 }

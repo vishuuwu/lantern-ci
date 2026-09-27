@@ -201,6 +201,7 @@ func validateSpec(v *validator, s RepositorySpec) {
 			v.add(fmt.Sprintf("spec.ignoreJobs[%d]", i), j, "must be \"<workflow>.yml:<job-id>\" or \"<workflow>.yml:*\"")
 		}
 	}
+	validateJobs(v, s.Jobs)
 	validateCanary(v, s.Canary)
 	if !envName.MatchString(s.Cutover.Variable) || strings.HasPrefix(strings.ToUpper(s.Cutover.Variable), "GITHUB_") {
 		v.add("spec.cutover.variable", s.Cutover.Variable, "must be a GitHub Actions variable name (letters, digits, '_'; not starting with GITHUB_)")
@@ -226,6 +227,37 @@ func validateLabels(v *validator, labels []string) {
 		}
 		seen[key] = true
 	}
+}
+
+func validateJobs(v *validator, j JobsSpec) {
+	switch j.NewJobs {
+	case NewJobsAuto, NewJobsManual:
+	default:
+		v.add("spec.jobs.newJobs", string(j.NewJobs), "must be %q or %q", NewJobsAuto, NewJobsManual)
+	}
+	for _, list := range []struct {
+		field string
+		keys  []string
+	}{{"spec.jobs.run", j.Run}, {"spec.jobs.known", j.Known}} {
+		seen := map[string]bool{}
+		for i, k := range list.keys {
+			path := fmt.Sprintf("%s[%d]", list.field, i)
+			if !ValidJobKey(k) {
+				v.add(path, k, "must be \"<workflow>.yml:<job-id>\"")
+				continue
+			}
+			if seen[strings.ToLower(k)] {
+				v.add(path, k, "duplicate job key")
+			}
+			seen[strings.ToLower(k)] = true
+		}
+	}
+}
+
+// ValidJobKey reports whether key has the form "workflow-file.yml:job-id".
+func ValidJobKey(key string) bool {
+	file, job, ok := strings.Cut(key, ":")
+	return ok && workflowFile.MatchString(file) && jobID.MatchString(job)
 }
 
 func validateCanary(v *validator, c CanarySpec) {

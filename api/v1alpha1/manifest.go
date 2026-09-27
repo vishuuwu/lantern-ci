@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +21,10 @@ type Manifest struct {
 }
 
 var manifestExts = []string{".yaml", ".yml", ".json"}
+
+// ErrNoManifests is wrapped by ReadManifests when a directory holds no
+// manifest files, so callers can tell an empty directory from a read error.
+var ErrNoManifests = errors.New("no manifest files found")
 
 // ReadManifests expands -f arguments (files, directories, "-" for stdin)
 // into documents. Directories are read one level deep in name order.
@@ -70,7 +75,7 @@ func expandPath(p string) ([]string, error) {
 		}
 	}
 	if len(files) == 0 {
-		return nil, fmt.Errorf("%s: no %v files found", p, manifestExts)
+		return nil, &noManifestsError{dir: p}
 	}
 	return files, nil
 }
@@ -143,3 +148,11 @@ func hasContent(doc []byte) bool {
 	}
 	return false
 }
+
+type noManifestsError struct{ dir string }
+
+func (e *noManifestsError) Error() string {
+	return fmt.Sprintf("%s: no %v files found", e.dir, manifestExts)
+}
+
+func (e *noManifestsError) Is(target error) bool { return target == ErrNoManifests }

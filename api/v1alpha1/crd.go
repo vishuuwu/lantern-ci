@@ -22,6 +22,7 @@ var enumValues = map[reflect.Type][]any{
 	reflect.TypeFor[Phase]():           {string(PhasePending), string(PhaseBlocked), string(PhaseReady), string(PhaseDegraded), string(PhaseSuspended), string(PhaseDeleting)},
 	reflect.TypeFor[ConditionStatus](): {string(ConditionTrue), string(ConditionFalse), string(ConditionUnknown)},
 	reflect.TypeFor[Severity]():        {string(SeverityError), string(SeverityWarning), string(SeverityInfo)},
+	reflect.TypeFor[NewJobsPolicy]():   {string(NewJobsAuto), string(NewJobsManual)},
 }
 
 // schemaOverrides adds constraints and server-side defaults (mirroring
@@ -38,7 +39,13 @@ var schemaOverrides = map[string]map[string]any{
 	"spec.cache.maxLeases":   {"minimum": 0},
 	"spec.canary.mode":       {"default": string(DefaultCanaryMode)},
 	"spec.cutover.variable":  {"default": DefaultCutoverVar},
+	"spec.jobs.newJobs":      {"default": string(DefaultNewJobs)},
+	"spec.jobs.run[]":        {"pattern": jobKeyPattern},
+	"spec.jobs.known[]":      {"pattern": jobKeyPattern},
 }
+
+// jobKeyPattern mirrors ValidJobKey.
+const jobKeyPattern = `^[A-Za-z0-9._-]+\.ya?ml:[A-Za-z_][A-Za-z0-9_-]*$`
 
 // CRD renders an apiextensions.k8s.io/v1 CustomResourceDefinition for
 // Repository. The OpenAPI v3 schema is derived from the Go types by

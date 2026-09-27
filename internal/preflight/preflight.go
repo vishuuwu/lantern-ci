@@ -48,8 +48,11 @@ type Options struct {
 type Preflighter struct {
 	factory   func(v1alpha1.Repository, core.Credential) (core.GitHub, error)
 	ourLabels func(v1alpha1.Repository) []string
-	now       func() time.Time
-	log       *slog.Logger
+	// inferLabels is set when OurLabels is the default, so a repository
+	// without spec.labels gets labels inferred from its workflows.
+	inferLabels bool
+	now         func() time.Time
+	log         *slog.Logger
 }
 
 var _ core.Preflighter = (*Preflighter)(nil)
@@ -61,6 +64,7 @@ func New(opts Options, logger *slog.Logger) (*Preflighter, error) {
 	}
 	p := &Preflighter{factory: opts.GitHubFactory, ourLabels: opts.OurLabels, now: opts.Now, log: logger}
 	if p.ourLabels == nil {
+		p.inferLabels = true
 		p.ourLabels = func(r v1alpha1.Repository) []string {
 			if len(r.Spec.Labels) > 0 {
 				return r.Spec.Labels
@@ -180,8 +184,10 @@ func (r *run) finding(sev v1alpha1.Severity, check, code, loc, msg, fix string) 
 	})
 }
 
-func (r *run) credsSetCmd() string {
-	return fmt.Sprintf("`lanternctl creds set %s`", r.cred.Ref)
+// storeHint tells the user how to store a replacement credential. Fix text is
+// shown both in the web console and by lanternctl, so it names both.
+func (r *run) storeHint() string {
+	return fmt.Sprintf("paste it in the Lantern console or run `lanternctl creds set %s`", r.cred.Ref)
 }
 
 // checkCredentialAndRepo evaluates CredentialValid and RepoAccessible. It
@@ -193,7 +199,7 @@ func (r *run) checkCredentialAndRepo(ctx context.Context) bool {
 		msg := fmt.Sprintf("credential %q cannot be used: %v", r.cred.Ref, err)
 		r.set(cc, v1alpha1.ConditionFalse, "InvalidCredential", msg)
 		r.finding(v1alpha1.SeverityError, cc, "InvalidCredential", "", msg,
-			fmt.Sprintf("Store a valid credential with %s (a PAT needs a token; an App needs its client ID, installation ID and private key PEM).", r.credsSetCmd()))
+			"Store a valid credential: "+r.storeHint()+" (a PAT needs a token; an App needs its client ID, installation ID and private key PEM).")
 		r.blockAfter(cc, "credential is not valid")
 		return false
 	}
@@ -210,7 +216,7 @@ func (r *run) checkCredentialAndRepo(ctx context.Context) bool {
 			msg = "GitHub rejected the App credential (401): wrong client ID or private key, or the installation was removed"
 		}
 		r.set(cc, v1alpha1.ConditionFalse, "Unauthorized", msg)
-		r.finding(v1alpha1.SeverityError, cc, "Unauthorized", "", msg, "Create a new token (or App key) and run "+r.credsSetCmd()+".")
+		r.finding(v1alpha1.SeverityError, cc, "Unauthorized", "", msg, "Create a new token (or App key) on GitHub, then "+r.storeHint()+".")
 		r.blockAfter(cc, "credential is not valid")
 		return false
 	case errors.As(err, &limited):
@@ -247,7 +253,7 @@ func (r *run) checkCredentialAndRepo(ctx context.Context) bool {
 		msg := fmt.Sprintf("token expires %s", tok.ExpiresAt.UTC().Format("2006-01-02 15:04 MST"))
 		r.set(cc, v1alpha1.ConditionTrue, "ExpiresSoon", msg)
 		r.finding(v1alpha1.SeverityWarning, cc, "TokenExpiresSoon", "", msg,
-			"Rotate it and run "+r.credsSetCmd()+". A GitHub App credential does not expire.")
+			"Create a new one on GitHub, then "+r.storeHint()+". A GitHub App credential does not expire.")
 	} else {
 		msg := "GitHub accepted the credential (" + tok.Kind + ")"
 		if tok.ExpiresAt != nil {
@@ -377,7 +383,7 @@ func (r *run) permissionFix(perm string) string {
 		return fmt.Sprintf("Edit the token (GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Edit) and under Repository permissions set %q to %q.", name, level)
 	case github.TokenClassicPAT:
 		if !hasScope(r.res.Token.Scopes, "repo") {
-			return "Regenerate the classic token with the `repo` scope (GitHub → Settings → Developer settings → Personal access tokens (classic)), then run " + r.credsSetCmd() + "."
+			return "Regenerate the classic token with the `repo` scope (GitHub → Settings → Developer settings → Personal access tokens (classic)), then " + r.storeHint() + "."
 		}
 		if strings.HasPrefix(perm, "administration") {
 			return fmt.Sprintf("The token's owner needs the Admin role on %s (repository Settings → Collaborators and teams); or use a GitHub App.", r.repo.Spec.GitHub)
@@ -505,6 +511,19 @@ func (r *run) checkForkPolicy(pol core.ActionsPolicy, unreadable map[string]bool
 	}
 }
 
+// labels returns the labels to check the workflows against. A repository
+// without spec.labels (an onboarding preview; stored repositories are always
+// defaulted) gets labels inferred from its workflows.
+func (r *run) labels(files map[string][]byte, vars map[string]string) []string {
+	if len(r.repo.Spec.Labels) == 0 && r.p.inferLabels {
+		if files == nil {
+			return append([]string(nil), DefaultLabels...)
+		}
+		return InferLabels(files, vars)
+	}
+	return r.p.ourLabels(r.repo)
+}
+
 func (r *run) checkWorkflows(ctx context.Context) {
 	const wc = v1alpha1.CondWorkflowsCompatible
 	if !r.contentsReadable {
@@ -518,17 +537,18 @@ func (r *run) checkWorkflows(ctx context.Context) {
 		r.finding(v1alpha1.SeverityWarning, wc, "WorkflowFetchFailed", r.repo.Spec.GitHub, msg, "Check GitHub connectivity; preflight retries on its next interval.")
 		return
 	}
+	r.res.Jobs = []core.JobInfo{}
 	if len(files) == 0 {
+		r.res.Labels = r.labels(nil, nil)
 		msg := fmt.Sprintf("no workflow files in .github/workflows on %s", r.res.Repo.DefaultBranch)
 		r.set(wc, v1alpha1.ConditionFalse, "NoWorkflows", msg)
 		r.finding(v1alpha1.SeverityError, wc, "NoWorkflows", r.repo.Spec.GitHub, msg,
-			fmt.Sprintf("Add a workflow whose jobs use `runs-on: [%s]`.", strings.Join(r.p.ourLabels(r.repo), ", ")))
+			fmt.Sprintf("Add a workflow whose jobs use `runs-on: [%s]`.", strings.Join(r.res.Labels, ", ")))
 		return
 	}
 
 	in := WorkflowInput{
 		RepoName:        r.repo.Metadata.Name,
-		OurLabels:       r.p.ourLabels(r.repo),
 		RunnerGroup:     r.repo.Spec.RunnerGroup,
 		CutoverVariable: r.repo.Spec.Cutover.Variable,
 		IgnoreJobs:      r.repo.Spec.IgnoreJobs,
@@ -542,8 +562,11 @@ func (r *run) checkWorkflows(ctx context.Context) {
 	if vars, err := r.gh.ListVariables(ctx); err == nil {
 		in.Variables, in.VariablesKnown = vars, true
 	}
+	in.OurLabels = r.labels(files, in.Variables)
+	r.res.Labels = in.OurLabels
 
 	rep := AnalyzeWorkflows(files, in)
+	r.res.Jobs = rep.Infos
 	r.res.Findings = append(r.res.Findings, rep.Findings...)
 	total := 0
 	for _, j := range rep.Jobs {

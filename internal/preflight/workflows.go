@@ -75,6 +75,9 @@ type WorkflowInput struct {
 type WorkflowReport struct {
 	Jobs     []JobReport
 	Findings []v1alpha1.Finding
+	// Infos describes each job ("file.yml:job" key) for the console and
+	// the controller's job filter. Never nil.
+	Infos []core.JobInfo
 }
 
 // Errors counts error-severity findings.
@@ -126,11 +129,25 @@ type jobRecord struct {
 	// broken marks a call to a local reusable workflow that could not be
 	// followed (already reported).
 	broken bool
+
+	// Facts for JobInfo.
+	name        string   // `name:` as written ("" = none)
+	rawRunsOn   []string // runs-on as written
+	environment bool     // uses environment:
+	root        string   // top-level workflow the job was reached from
 }
 
 // AnalyzeWorkflows lints workflow files and classifies every job by where
 // its runs-on sends it. files is keyed by file name ("ci.yml").
 func AnalyzeWorkflows(files map[string][]byte, in WorkflowInput) WorkflowReport {
+	a := analyze(files, in)
+	a.checkCompetingRunners()
+	a.report.Infos = a.jobInfos()
+	return a.report
+}
+
+// analyze parses, lints, resolves and classifies every job.
+func analyze(files map[string][]byte, in WorkflowInput) *analyzer {
 	a := &analyzer{
 		in:      in,
 		ours:    map[string]bool{"self-hosted": true},
@@ -169,8 +186,7 @@ func AnalyzeWorkflows(files map[string][]byte, in WorkflowInput) WorkflowReport 
 	for _, key := range a.order {
 		a.classify(a.records[key])
 	}
-	a.checkCompetingRunners()
-	return a.report
+	return a
 }
 
 // worlds returns the vars contexts to evaluate: one with the cutover
@@ -239,6 +255,11 @@ func (a *analyzer) record(file string, job *actionlint.Job, via string) *jobReco
 		return r
 	}
 	r := &jobRecord{JobReport: JobReport{File: file, Job: job.ID.Value, Line: line(job.Pos), Via: via}}
+	if job.Name != nil {
+		r.name = job.Name.Value
+	}
+	r.environment = job.Environment != nil
+	r.rawRunsOn = rawRunsOn(job.RunsOn)
 	a.records[key] = r
 	a.order = append(a.order, key)
 	return r
@@ -262,6 +283,9 @@ func (a *analyzer) ignored(file, job string) bool {
 func (a *analyzer) walk(file string, wf *actionlint.Workflow, inputs []*value, via string, vars *value, stack []string) {
 	for _, job := range sortedJobs(wf) {
 		rec := a.record(file, job, via)
+		if rec.root == "" && len(stack) > 0 {
+			rec.root = stack[0]
+		}
 		if a.ignored(file, job.ID.Value) {
 			rec.Class = JobIgnored
 			continue

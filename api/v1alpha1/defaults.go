@@ -10,6 +10,7 @@ const (
 	DefaultCanaryTimeout  = "30m"
 	DefaultForkPolicy     = ForkPolicyDeny
 	DefaultCanaryMode     = CanaryPassive
+	DefaultNewJobs        = NewJobsAuto
 	defaultLabelSelfHost  = "self-hosted"
 	defaultLabelLanternID = "lantern"
 )
@@ -71,5 +72,8 @@ func Default(r *Repository, d Defaults) {
 	}
 	if s.Cutover.Variable == "" {
 		s.Cutover.Variable = DefaultCutoverVar
+	}
+	if s.Jobs.NewJobs == "" {
+		s.Jobs.NewJobs = DefaultNewJobs
 	}
 }

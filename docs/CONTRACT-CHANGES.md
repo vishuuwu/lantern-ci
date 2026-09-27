@@ -38,3 +38,24 @@ Additive changes to the frozen contracts (`api/v1alpha1`, `internal/config/confi
 ## config.ResolvedRunner.RuntimeWarnings ([]string)
 - **Added by:** integration review.
 - **Why:** the runtime is resolved twice at boot (config against probed docker facts, then the executor's preflight). lanternd drops the config's runtime warnings from status once the executor has resolved the runtime, so the privileged fallback is reported once. They stay in Resolve's warning list for `lanternd config check`.
+
+## Web console: spec.jobs, job lists, ConsoleControl
+- **Added by:** console backend workstream (see `docs/console/CONTRACT.md`).
+- **api/v1alpha1:** `RepositorySpec.Jobs JobsSpec` (`newJobs` auto|manual, defaulted to auto; `run`, `known` of `"file.yml:job-id"` keys, validated and in the CRD schema), `JobsSpec.Accepts(key)` (the accept rule), `ValidJobKey`, `JobInfo` (same JSON as `core.JobInfo`) and the `JobClass*` constants. `RepositoryStatus` gains `jobs` (from the last preflight that could read the workflows) and `newJobs` (Lantern-compatible keys absent from `spec.jobs.known`; empty while no selection exists).
+- **internal/core:** `PreflightResult.Jobs []JobInfo` (nil = workflows unreadable, keep the last list) and `PreflightResult.Labels` (the labels checked; inferred from the workflows when `spec.labels` is empty, which only an onboarding preview sends). `JobInfo`. `SystemStatus.ConsoleURL`. New interface `ConsoleControl` (embeds `Control`; adds `Preview`, `SetRepoToken`, `Suspend`, `Resume`, `RepoRunners`, `PatchJobs`) with `PreviewRequest`/`PreviewResult`, implemented by `internal/controller`. `Control` itself is unchanged, so existing fakes still compile.
+- **JSON tags on core.RepoInfo and core.TokenInfo** (lowerCamel: `fullName`, `defaultBranch`, `ownerIsOrg`, `kind`, `expiresAt`, `rateRemain`, ...). They are now served by `POST /api/preview`; nothing serialised them before.
+- **internal/api:** `(*Server).SetConsoleKeys(ConsoleKeys)` enables `GET /v1/console/key` and `POST /v1/console/key/rotate` (404 while the console is disabled). `WriteJSON`/`WriteError` are exported so the console shares the error format. Client: `ConsoleKey`, `RotateConsoleKey`; wire: `ConsoleKey`.
+- **internal/config:** `Config.Console{addr, keyFile}` → `Resolved.Console{Addr ("" = off), KeyFile}`; `DefaultConsoleKeyFile`. `lanternd config resolve --json` gains `consoleAddr` and `consoleKeyFile` (additive).
+- **Controller behaviour:** the listener's session is wrapped (`jobFilter`) so `AcquireJobs` only receives accepted jobs, per `spec.jobs`. Rejections are logged at debug and emit a `JobSkipped` event at most every 10 minutes per job.
+- **Why:** the console's onboarding wizard needs a dry-run preflight with an in-memory token, a per-job selection that the controller enforces, and a key the CLI can print.
+
+## core.RunnerRecord.JobResult (string, `jobResult`)
+- **Added by:** job-result workstream.
+- **What:** GitHub's conclusion from `JobCompleted.Result`, lower-cased (`succeeded`, `failed`, `canceled`, `skipped`, ...; `unknown` when GitHub sent none). Empty until the completion arrives. Served on `/v1/runners` and the console's runner lists; `lanternctl runners` and `describe repo` show it as RESULT.
+- **internal/store:** migration `0002_job_result.sql` adds `runners.job_result`. `FinishRunner` leaves it alone and `PutRunner` with an empty `JobResult` keeps the stored one. New optional capability `SetRunnerJobResult(ctx, id, result string) error`, discovered by the controller by type assertion (the `core.Store` interface is unchanged), sets the result of a runner that already exited when its `JobCompleted` arrives late.
+- **Why:** a runner's exit code says whether the runner worked, not whether the job passed; the console and CLI showed "Finished" for failed jobs.
+
+## api/v1alpha1.ErrNoManifests (error sentinel)
+- **Added by:** job-result workstream.
+- **What:** `ReadManifests` wraps it when a directory holds no `.yaml`/`.yml`/`.json` files; the message is unchanged.
+- **Why:** lanternd's boot-time `reposDir` apply logs an empty `repos.d` (the packaged default) at debug instead of warning "repos dir unreadable" on every start; real read errors still warn.
