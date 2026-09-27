@@ -15,3 +15,14 @@ Additive changes to the frozen contracts (`api/v1alpha1`, `internal/config/confi
 - **Added by:** control-plane workstream.
 - `Default(*Repository, Defaults)`, `Validate(Repository) error` (returns `*ValidationError` with k8s-style field paths), `ValidateName`, `ValidateGitHubRepo`, `ValidateCredentialRef`, `IsGitHubHostedLabel`, `ParseBytes("40Gi")`, `SetCondition/FindCondition/IsTrue`, `CRD() []byte`, and the `Default*` constants.
 - **Why:** the controller defaults and validates on apply; preflight can reuse `IsGitHubHostedLabel`; lanternctl prints the CRD.
+
+## Optional capabilities the controller discovers by type assertion (no core change)
+- **Added by:** controller workstream.
+- `Admitter` may implement `Readopt(core.Ticket) core.Ticket` (internal/admission does). At boot the controller readopts one ticket per adopted runner, with `ID` = runner ID and `Memory` = the stored `RunnerRecord.TicketMem` (or the profile's reserve), and later releases the returned ticket exactly once. Without it, adopted runners are not counted against the budget (a warning is logged).
+- `CacheStore` may implement `Reclaim(activeLeaseIDs []string) error` (internal/cache does). The controller calls it **once per boot, always** (possibly with an empty list), after `Executor.List`, naming the leases of adopted runners. Adopted leases are released via `Release(&core.Lease{ID, RepoName}, healthy)` without `Path`.
+- **Why:** re-adoption after a daemon restart must restore admission and lease accounting without widening the frozen interfaces.
+
+## Controller owns Executor.Run
+- **Added by:** controller workstream.
+- `controller.(*Controller).Run` calls `Executor.Run` itself (adoption via `Executor.List` must happen before exits are consumed). lanternd must **not** call `Executor.Run`; it only constructs the executor and passes it in `controller.Deps`.
+- `controller.Apply` returns errors wrapping `core.ErrInvalid` around a `*v1alpha1.ValidationError`; "being deleted" clashes wrap `core.ErrConflict`; missing repositories wrap `core.ErrNotFound`.
