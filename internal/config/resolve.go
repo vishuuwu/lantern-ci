@@ -22,7 +22,7 @@ const (
 	DefaultCredentialsDir    = "/etc/lantern/credentials"
 	DefaultReposDir          = "/etc/lantern/repos.d"
 	DefaultSlice             = "lantern.slice"
-	DefaultImage             = "ghcr.io/lantern-ci/runner:latest"
+	DefaultImage             = "lantern-runner:local"
 	DefaultDockerHost        = "unix:///var/run/docker.sock"
 	DefaultNetwork           = "lantern"
 	DefaultProfile           = "default"

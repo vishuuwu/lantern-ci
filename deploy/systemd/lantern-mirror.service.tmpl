@@ -1,0 +1,35 @@
+# Rendered by lantern.sh from deploy/systemd/lantern-mirror.service.tmpl.
+# Docker Hub pull-through cache for job dockerds. It publishes no host port:
+# it is reachable only on the "@@NETWORK@@" docker network as
+# http://@@MIRROR_NAME@@:5000 (set runner.registryMirror to that URL).
+# Optional upstream credentials (avoid Hub rate limits) go in
+# @@ETC_DIR@@/mirror.env as REGISTRY_PROXY_USERNAME / REGISTRY_PROXY_PASSWORD.
+[Unit]
+Description=Lantern registry pull-through mirror
+Documentation=file://@@LIBDIR@@/docs/operations.md
+Requires=docker.service
+After=docker.service
+Before=lanternd.service
+RequiresMountsFor=@@DATA_DIR@@
+
+[Service]
+Type=exec
+ExecStartPre=-@@DOCKER@@ rm -f @@MIRROR_NAME@@
+ExecStartPre=@@DOCKER@@ network inspect @@NETWORK@@ --format "network {{.Name}} ok"
+ExecStart=@@DOCKER@@ run --rm --name @@MIRROR_NAME@@ \
+  --network @@NETWORK@@ --mac-address @@MIRROR_MAC@@ \
+  --label dev.lantern.component=mirror \
+  --memory 512m --pids-limit 512 \
+  --read-only --tmpfs /tmp \
+  --env-file @@ETC_DIR@@/mirror.env \
+  -e REGISTRY_PROXY_REMOTEURL=@@MIRROR_UPSTREAM@@ \
+  -e REGISTRY_STORAGE_DELETE_ENABLED=true \
+  -e REGISTRY_HTTP_ADDR=0.0.0.0:5000 \
+  -v @@DATA_DIR@@/mirror:/var/lib/registry \
+  @@MIRROR_IMAGE@@
+ExecStop=@@DOCKER@@ stop --time 10 @@MIRROR_NAME@@
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

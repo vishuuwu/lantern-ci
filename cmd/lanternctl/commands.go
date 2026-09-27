@@ -45,7 +45,7 @@ func newApplyCmd(a *app) *cobra.Command {
 			if len(files) == 0 {
 				return usageError("-f is required")
 			}
-			manifests, err := readManifests(files, a.in)
+			manifests, err := v1alpha1.ReadManifests(files, a.in)
 			if err != nil {
 				return err
 			}
@@ -57,8 +57,8 @@ func newApplyCmd(a *app) *cobra.Command {
 			c := a.client()
 			failed := 0
 			for _, m := range manifests {
-				if m.err == nil {
-					resp, err := c.Apply(ctx, m.repo)
+				if m.Err == nil {
+					resp, err := c.Apply(ctx, m.Repo)
 					if err == nil {
 						fmt.Fprintf(a.out, "repository/%s %s\n", resp.Repository.Metadata.Name, resp.Result)
 						continue
@@ -66,10 +66,10 @@ func newApplyCmd(a *app) *cobra.Command {
 					if errors.Is(err, client.ErrUnavailable) {
 						return err // no point trying the rest
 					}
-					m.err = err
+					m.Err = err
 				}
 				failed++
-				fmt.Fprintf(a.errOut, "error: %s: %s\n", m.source, describeError(m.err, a.socket))
+				fmt.Fprintf(a.errOut, "error: %s: %s\n", m.Source, describeError(m.Err, a.socket))
 			}
 			if failed > 0 {
 				return fmt.Errorf("%d of %d resources failed", failed, len(manifests))
@@ -232,7 +232,7 @@ func newCutoverCmd(a *app) *cobra.Command {
 		Use:   "cutover NAME",
 		Short: "Point the repository's workflows at Lantern by setting its cutover variable",
 		Long: "Sets the repository Actions variable named by spec.cutover.variable to the runner labels.\n" +
-			"Workflows using `runs-on: ${{ vars.LANTERN_RUNNER || 'ubuntu-latest' }}` then run on Lantern.",
+			"Workflows using `runs-on: ${{ fromJSON(vars.LANTERN_RUNNER || '\"ubuntu-latest\"') }}` then run on Lantern.",
 		Args:              exactArgs("NAME"),
 		ValidArgsFunction: completeRepoNames(a, 1),
 		RunE: func(cmd *cobra.Command, args []string) error {

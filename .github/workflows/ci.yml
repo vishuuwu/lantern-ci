@@ -1,0 +1,74 @@
+# CI for Lantern itself (not for the repositories Lantern serves).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: go (test -race, vet, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # lantern.sh derives the version from git describe
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go mod verify
+        run: go mod verify
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l $(git ls-files '*.go'))"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed on:"; echo "$unformatted"; exit 1
+          fi
+      - name: go vet
+        run: make vet
+      - name: go test -race
+        run: make test
+      - name: build (amd64, arm64)
+        run: |
+          make build ARCH=amd64
+          ./lantern.sh build --no-image --arch arm64
+      - name: dist tarball
+        run: make dist ARCH=amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lantern-dist
+          path: dist/*.tar.gz*
+          retention-days: 14
+
+  shell:
+    name: shell (shellcheck, dry-run smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          make shellcheck
+      - name: render units and verify them with systemd-analyze
+        run: |
+          out="$(mktemp -d)"
+          LANTERN_ROOT="$PWD" deploy/scripts/render.sh --out "$out"
+          # Missing binaries are expected here; any other complaint fails.
+          systemd-analyze verify --man=no "$out"/*.service "$out"/*.slice 2>&1 \
+            | grep -v 'is not executable: No such file or directory' | tee "$out/verify.log"
+          ! grep -q . "$out/verify.log"
+      - name: doctor (read-only)
+        run: ./lantern.sh --no-color doctor || true
+      - name: install --dry-run
+        run: ./lantern.sh --no-color --dry-run install --with-mirror --with-firewall --no-image

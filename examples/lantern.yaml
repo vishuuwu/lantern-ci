@@ -68,7 +68,7 @@ disk:
 
 runner:
   # Default runner image; a Repository can override it with spec.image.
-  image: ghcr.io/lantern-ci/runner:latest
+  image: lantern-runner:local
   # Docker inside jobs: auto (sysbox-runc when registered with docker, else
   # privileged) | sysbox | privileged (weaker isolation) | none (no docker).
   runtime: auto

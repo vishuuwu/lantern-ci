@@ -302,10 +302,10 @@ func TestUsageAndConnectionErrors(t *testing.T) {
 func TestInitRoundTrips(t *testing.T) {
 	r := runCLI(t, "/unused", "", "init", "repo", "123", "--github", "acme/app", "--credential", "p", "--labels", "self-hosted,true,app-ci")
 	require.Equal(t, 0, r.code, r.stderr)
-	ms := parseManifests("init", []byte(r.stdout))
+	ms := v1alpha1.ParseManifests("init", []byte(r.stdout))
 	require.Len(t, ms, 1)
-	require.NoError(t, ms[0].err)
-	repo := ms[0].repo
+	require.NoError(t, ms[0].Err)
+	repo := ms[0].Repo
 	require.Equal(t, "123", repo.Metadata.Name)
 	require.Equal(t, []string{"self-hosted", "true", "app-ci"}, repo.Spec.Labels)
 	v1alpha1.Default(&repo, v1alpha1.Defaults{})
@@ -320,11 +320,4 @@ func TestCRDCommand(t *testing.T) {
 	r := runCLI(t, "/unused", "", "crd")
 	require.Equal(t, 0, r.code)
 	require.Equal(t, string(v1alpha1.CRD()), r.stdout)
-}
-
-func TestSplitYAMLDocuments(t *testing.T) {
-	docs := splitYAMLDocuments([]byte("---\na: 1\n--- # sep with comment\nb: 2\r\n---\n\n# only a comment\n"))
-	require.Len(t, docs, 2)
-	require.Equal(t, "a: 1\n", string(docs[0]))
-	require.Equal(t, "b: 2\r\n", string(docs[1]))
 }

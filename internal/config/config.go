@@ -72,8 +72,8 @@ type Disk struct {
 }
 
 type Runner struct {
-	// Image is the default runner image. Default ghcr.io/lantern-ci/runner:latest
-	// (the installer builds and tags lantern-runner:local and sets this).
+	// Image is the default runner image. Default lantern-runner:local
+	// (built and tagged by `lantern.sh build` / `install`).
 	Image string `json:"image,omitempty"`
 	// Runtime: "auto" (sysbox-runc if registered with docker, else privileged dind),
 	// "sysbox", "privileged", "none" (no docker inside the job).
