@@ -17,6 +17,7 @@ Lantern is a generic self-hosted GitHub Actions runner service: an autoscaler bu
 - **`internal/core/core.go`:** all cross-package interfaces, plus which package owns each one. Contract changes must be additive and logged in `docs/CONTRACT-CHANGES.md`.
 - **`cmd/lanternd`:** wiring. Each component registers its own Prometheus collectors; `serve_test.go` guards against duplicate registration.
 - **`cmd/lanternctl`:** kubectl-style CLI.
+- **`internal/console`:** the localhost web console (API-key sign-in). `web/` is plain ES modules with no build step. The approved design and brand are in `docs/console/design-v4.html` and `design.md`, and the API contract is in `docs/console/CONTRACT.md`. Run `go run -tags devserver ./internal/console/devserver` for a mock backend.
 - **`api/v1alpha1`:** the `Repository` resource (CRD-compatible).
 - **`internal/controller`:** reconcilers, the scaler pump, and exit handling. Record breaker outcomes *before* anything wakes the pump.
 - **`images/runner`:** the job image and its entrypoint phase and exit-code protocol (see SPEC.md).

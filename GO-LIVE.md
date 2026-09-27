@@ -31,7 +31,14 @@ What the install flags do:
 
 Every step is idempotent. `--dry-run` prints the actions without running them. Afterwards, back up `/etc/lantern` (it holds the credentials key) and add operators to the `lantern` group.
 
-## 3. GitHub credential (you)
+## 3. Open the console (you)
+```bash
+lanternctl ui key                                   # prints the console API key
+ssh -L 9480:localhost:9480 fastcode-nuc             # from your laptop; or browse on the server
+```
+Open http://localhost:9480 and paste the key. Onboarding (steps 4–5) can be done entirely in the console: **Add repository** takes the repo link and a token. The page shows exactly how to create the token on GitHub, verifies it, lists every CI job so you can choose what runs here, and saves. The CLI commands below do the same thing.
+
+## 3b. GitHub credential (you, CLI alternative)
 Pick one:
 
 - **GitHub App** (recommended). Repository permissions:
