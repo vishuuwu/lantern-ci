@@ -1,0 +1,80 @@
+# Deployment to PROD (the Billie bot). AUTOMATIC trigger: prod ships on every
+# push to `main` that touches lighthouse_v2/** (so merging staging→main deploys
+# prod). The gate is the staging→main merge itself — verify on staging first,
+# then merging to main ships it. (If the repo moves to GitHub Pro/Team and you
+# want an explicit approval gate back, add Required reviewers to the `production`
+# environment below — the same wiring becomes a built-in Approve-button gate.)
+#
+# Topology: prod runs on-prem on the `shakaal` box as the `lhos` service user,
+# deploy dir /opt/lhos/prod/lighthouseOS (tmux `lhos-prod` under deploy/tmux-up.sh,
+# serving the prod SLACK_BOT_TOKEN = Billie). GitHub-hosted runners cannot reach
+# that box, so this runs on a SELF-HOSTED runner registered ON it as lhos (label
+# `lighthouse-prod`). The deploy runs locally — no SSH, no secrets: the prod .env
+# already lives on the box.
+#
+# The deploy SEQUENCE lives in lighthouse_v2/deploy/deploy-prod.sh (so it can also
+# be run by hand on the box). This workflow only (a) syncs the live working tree to
+# the chosen commit — which also refreshes deploy-prod.sh itself — then (b) runs it.
+name: deploy-prod
+
+on:
+  # Automatic — prod ships on every push to `main` that touches what actually
+  # runs. Merging staging→main IS the act of shipping prod; there is no separate
+  # manual click. Still keep workflow_dispatch so a maintainer can re-run a
+  # deploy by hand (e.g. after fixing the box) without a new commit.
+  push:
+    branches: [main]
+    paths:
+      - 'lighthouse_v2/**'
+      - '.github/workflows/deploy-prod.yml'
+  workflow_dispatch:
+
+# Never run two deploys at once, and never cancel one mid-flight — a deploy
+# can be partway through a migration or a restart. Queue them instead.
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Matches the label you give the self-hosted runner during registration.
+    runs-on: [self-hosted, lighthouse-prod]
+    timeout-minutes: 25
+
+    # Records each deploy under the `production` environment (repo Deployments view).
+    # Tracking-only on the current plan; add Required reviewers in Settings →
+    # Environments under GitHub Pro/Team and this same line becomes an Approve gate.
+    environment: production
+
+    # The live deployment dir on the box. The runner runs AS the `lhos` service
+    # user, so this is lhos's checkout — NOT the runner's _work dir.
+    env:
+      LHOS_DEPLOY_DIR: /opt/lhos/prod/lighthouseOS
+
+    # Login shell so the runner sources lhos's ~/.profile (bun on PATH +
+    # LHOS_NODE_BIN=/opt/node22/bin for the build).
+    defaults:
+      run:
+        shell: "bash -leo pipefail {0}"
+
+    steps:
+      # Prod ships `main` only. workflow_dispatch lets the operator pick any ref,
+      # so fail fast if this was run on something else.
+      - name: Refuse non-main refs
+        run: |
+          if [ "${{ github.ref_name }}" != "main" ]; then
+            echo "::error::prod deploys 'main' only — you ran it on '${{ github.ref_name }}'"; exit 1
+          fi
+
+      # We deliberately do NOT use actions/checkout — that clones into the
+      # runner's _work dir, but the thing we deploy is the long-lived checkout
+      # at LHOS_DEPLOY_DIR that tmux-up.sh points at. Sync THAT to the commit.
+      - name: Sync working tree to ${{ github.sha }}
+        run: |
+          cd "$LHOS_DEPLOY_DIR"
+          git fetch --prune "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "+refs/heads/${{ github.ref_name }}:refs/remotes/origin/${{ github.ref_name }}"
+          git reset --hard "${{ github.sha }}"
+          echo "tree now at $(git rev-parse --short HEAD)"
+
+      - name: Deploy (install, build, migrate, restart, health-check)
+        run: "$LHOS_DEPLOY_DIR/lighthouse_v2/deploy/deploy-prod.sh"

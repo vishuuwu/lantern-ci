@@ -1,0 +1,363 @@
+# Automated senior review when a PR is marked ready for review.
+#
+# ADVISORY, not a gate. The mechanical gate stays `v2-verify` (CI red on
+# typecheck/migration/schema/test failures); the human gate stays CODEOWNERS.
+# This job posts a Claude review pass as inline + summary comments — it does NOT
+# replace the `/review-pr` SOP flow (that one shows curated comments for human
+# approval BEFORE posting; this one posts directly, unsupervised).
+#
+# Design mirrors the /review-pr skill's split: the objective, greppable checks
+# run DETERMINISTICALLY as a shell step (a migration number that collides with
+# one staging already merged is invisible to branch-local `ls`/`verify`, so it
+# must be diffed against origin/<base> — not left to the model to remember). The
+# model then does the judgment review on top, fed those findings.
+#
+# Triggers:
+#   - ready_for_review : a draft flipped to ready (the case you asked for)
+#   - opened           : PRs opened directly as non-draft (ready_for_review does
+#                        NOT fire for those), guarded by the draft check below.
+#   - synchronize      : a new push to a ready PR — re-review the new tip so the
+#                        review never reflects a stale SHA. The concurrency block
+#                        cancels the in-flight run, so a burst of pushes only runs
+#                        the final commit to completion (≈1× cost, not N×).
+# Scoped to lighthouse_v2/** so v1-only PRs don't spend API budget.
+#
+# Requires: repo secret ANTHROPIC_API_KEY
+#   gh secret set ANTHROPIC_API_KEY --repo stencilman/lighthouseOS
+
+name: claude-review
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, synchronize]
+    branches: [staging, main]
+    paths:
+      - 'lighthouse_v2/**'
+
+# One in-flight review per PR. A new trigger (e.g. a fresh push) cancels the
+# stale run, so the review always reflects the current tip and never double-posts.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+jobs:
+  review:
+    # Skip drafts (`opened` fires for those too), and never let a fork's PR reach
+    # a self-hosted runner — dind is privileged, so branch code that lands there
+    # can reach the host. Private repos cannot be forked by outsiders, so the fork
+    # half is belt-and-braces today and a prerequisite for ever going public.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, lighthouse-ci]
+    env:
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      # The cross-PR migration check asks GitHub what OTHER open PRs claim, which no
+      # git command can answer — and excludes this PR from its own answer.
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The PR head (not the merge ref) so diffs are the author's real changes;
+          # full history so origin/<base> is reachable for the collision check.
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # Pin (NOT the default `latest`): `latest` resolves via
+          # api.github.com/.../git/refs/tags, which fails when GitHub's REST API is
+          # degraded. An exact version downloads the release directly, skipping it.
+          bun-version: 1.3.14
+
+      # Real deps so tsc reports real errors — the skill's "skipping bun install
+      # makes tsc report fake errors" trap. (The DB-heavy verify/test gate is NOT
+      # duplicated here; it runs as the separate `v2-verify` check, which the
+      # model reads via `gh pr checks` instead.)
+      - name: Install deps
+        working-directory: lighthouse_v2
+        run: bun install
+
+      # ── Deterministic checks (the skill's §3 objective signals) ────────────────
+      # Scripted, not left to the LLM. Writes det-findings.md (fed to the model)
+      # + the job summary, and emits annotations. Advisory: never fails the build
+      # (v2-verify is the gate) — but surfaces the blocker-class issues loudly.
+      - name: Deterministic checks (migration collision + comment hygiene)
+        run: |
+          set -uo pipefail
+          git fetch origin "$BASE_REF" --quiet
+          BASE="origin/$BASE_REF"
+          OUT=det-findings.md
+          : > "$OUT"
+          echo "## Deterministic checks (vs $BASE)" >> "$OUT"
+
+          staging_nums() { git ls-tree -r --name-only "$BASE" lighthouse_v2/data/migrations/ | grep -oE '[0-9]{3}\.sql' | sort -u; }
+          added_nums()   { git diff "$BASE...HEAD" --name-only --diff-filter=A -- 'lighthouse_v2/data/migrations/*.sql' | grep -oE '[0-9]{3}\.sql' | sort -u; }
+
+          # 1. Migration number collision — a number the PR adds that the base already uses.
+          COLL=$(comm -12 <(staging_nums) <(added_nums) || true)
+          MAX=$(staging_nums | grep -oE '[0-9]{3}' | sort | tail -1)
+          if [ -n "$COLL" ]; then
+            echo "::error title=Migration collision::NNN already on $BASE: $COLL — rebase + renumber above $MAX"
+            echo "- 🔴 **Migration collision** — number(s) already merged on \`$BASE\`: \`$(echo $COLL | tr '\n' ' ')\`. Rebase onto \`$BASE_REF\` and renumber above \`$MAX\`." >> "$OUT"
+          fi
+
+          # 2. Non-monotonic — a PR migration at or below the base's high-water mark.
+          for f in $(added_nums); do
+            n=${f%.sql}
+            if [ -n "$MAX" ] && [ "$((10#$n))" -le "$((10#$MAX))" ] && [ -z "$COLL" ]; then
+              echo "::warning title=Non-monotonic migration::$n <= staging max $MAX"
+              echo "- 🟠 **Non-monotonic migration** \`$n\` ≤ base max \`$MAX\` — renumber above \`$MAX\`." >> "$OUT"
+            fi
+          done
+
+          # 2b. Cross-PR collision — the number is free on the base but ANOTHER OPEN PR
+          #     already claims it. `core.schema_migrations`' PK is `sequence`, so the
+          #     first to merge wins and every other PR fails at apply with
+          #     `duplicate key … schema_migrations_pkey`. Checks 1 and 2 compare each
+          #     branch to the base and have no cross-PR awareness, so four PRs on one
+          #     number all passed — four reviewers caught it four times instead.
+          #     Advisory like the rest: renumbering is only possible at merge time
+          #     (runner.migrations-integrity.test.ts requires a gap-free 1…N), so the
+          #     action is "whoever merges second rebases and takes base_max + 1".
+          MINE=$(added_nums | tr '\n' ' ')
+          if [ -n "$MINE" ]; then
+            OTHERS=$(gh pr list --state open --base "$BASE_REF" --limit 100 \
+                       --json number,files \
+                       --jq '.[] | . as $pr | .files[].path
+                             | select(startswith("lighthouse_v2/data/migrations/"))
+                             | select(endswith(".sql")) | select(endswith(".down.sql") | not)
+                             | capture("(?<n>[0-9]{3})\\.sql$").n
+                             | "\($pr.number) \(.)"' 2>/dev/null | sort -u || true)
+            for f in $(added_nums); do
+              n=${f%.sql}
+              CLASH=$(echo "$OTHERS" | awk -v n="$n" -v pr="${PR_NUMBER:-0}" '$2 == n && $1 != pr {print $1}' | sort -u | tr '\n' ' ')
+              if [ -n "$CLASH" ]; then
+                echo "::error title=Cross-PR migration collision::$n is also claimed by PR(s) $CLASH"
+                echo "- 🔴 **Cross-PR migration collision** — \`$n\` is also claimed by open PR(s) \`$CLASH\` against \`$BASE_REF\`. Only one can merge; the rest fail at apply with \`schema_migrations_pkey\`. Whoever merges second rebases and renumbers to \`base_max + 1\`." >> "$OUT"
+              fi
+            done
+          fi
+
+          # 3. Branch lag — a stale branch risks silent drift even without a collision.
+          LAG=$(git rev-list --left-right --count "$BASE...HEAD" | awk '{print $1}')
+          echo "- Branch is **$LAG commit(s) behind** \`$BASE\`." >> "$OUT"
+
+          # 4. Comment hygiene (added .ts lines only) — skill §13 #16. Each hit = 🔴.
+          HITS=$( { \
+            git diff "$BASE...HEAD" -- 'lighthouse_v2/**/*.ts' | grep -nE '^\+\s*//.*\b(R[0-9]+-)?[BSN][0-9]+\b[:—-]' ; \
+            git diff "$BASE...HEAD" -- 'lighthouse_v2/**/*.ts' | grep -niE '^\+.*//.*(\bPR ?#[0-9]+\b|\bfix\b.*\breview\b|\baddress(es)?\b.*\breview\b|\bper\b.*\breview\b|\bas discussed\b|\bsenior(-| )(review|reviewer)\b|\bco-author(ed)?\b)' ; \
+          } || true )
+          if [ -n "$HITS" ]; then
+            echo "::warning title=Comment hygiene::review-tracking / process-narration comments in code"
+            { echo "- 🔴 **Comment hygiene** — review-tracking / process-narration comments in code (move to PR body / commit msg):"; echo '```'; echo "$HITS"; echo '```'; } >> "$OUT"
+          fi
+
+          # 5. Migrations are structure-only — no tenant-focused/hardcoded data.
+          MIG_TENANT=$(git diff "$BASE...HEAD" -- 'lighthouse_v2/data/migrations/*.sql' | grep -nEi "^\+.*('fastcode'|fastcode\.ai|01900000-0000-7000-8000)" || true)
+          if [ -n "$MIG_TENANT" ]; then
+            echo "::error title=Tenant data in migration::migrations are structure-only — move to data/seed/"
+            { echo "- 🔴 **Tenant/hardcoded data in a migration** (structure-only rule — tenant data belongs in \`data/seed/\`):"; echo '```'; echo "$MIG_TENANT"; echo '```'; } >> "$OUT"
+          fi
+
+          # 6. Catalog seed hardcoding a tenant instead of current_setting('app.tenant_slug').
+          CAT_HARDCODE=$(git diff "$BASE...HEAD" -- 'lighthouse_v2/data/seed/*-catalog-*' | grep -nEi "^\+.*('fastcode'|01900000-0000-7000-8000)" || true)
+          if [ -n "$CAT_HARDCODE" ]; then
+            echo "::error title=Hardcoded tenant in catalog seed::use current_setting('app.tenant_slug')"
+            { echo "- 🔴 **Catalog seed hardcodes a tenant** — catalog is tenant-agnostic; resolve via \`current_setting('app.tenant_slug')\` (UUID literal belongs only in \`01-company-tenant.sql\`):"; echo '```'; echo "$CAT_HARDCODE"; echo '```'; } >> "$OUT"
+          fi
+
+          # 7. External-dependency seed (DayOne API / connector_config / cron_jobs) added
+          #    without touching the CI quiesce — confirm GitHub CI neutralizes it.
+          EXT_SEED=$(git diff "$BASE...HEAD" --diff-filter=AM -- 'lighthouse_v2/data/seed/**' | grep -nEi "^\+.*(cron_jobs|connector_config|openDayOneDb|fetchUsers|DATABASE_URL)" || true)
+          QUIESCE_TOUCHED=$(git diff "$BASE...HEAD" --name-only -- 'lighthouse_v2/scripts/db-ci-quiesce.ts')
+          if [ -n "$EXT_SEED" ] && [ -z "$QUIESCE_TOUCHED" ]; then
+            echo "::warning title=External-dep seed without CI quiesce::confirm db-ci-quiesce covers it"
+            { echo "- 🟠 **External-dependency seed (cron/connector/API) added without touching \`scripts/db-ci-quiesce.ts\`** — confirm CI disables it AND it self-skips without creds (cf. 06b-company-dayone-bootstrap.ts):"; echo '```'; echo "$EXT_SEED"; echo '```'; } >> "$OUT"
+          fi
+
+          echo "----- det-findings.md -----"; cat "$OUT"
+          cat "$OUT" >> "$GITHUB_STEP_SUMMARY"
+
+      # Typecheck — the skill's §3 objective signal. Appended to det-findings.md.
+      - name: Typecheck signal (tsc --noEmit)
+        working-directory: lighthouse_v2
+        run: |
+          set -uo pipefail
+          OUT="$GITHUB_WORKSPACE/det-findings.md"
+          echo "" >> "$OUT"; echo "## Typecheck (tsc --noEmit)" >> "$OUT"
+          if bunx tsc --noEmit 2> tsc.log; then
+            echo "- ✅ tsc clean." >> "$OUT"
+          else
+            N=$(grep -cE 'error TS' tsc.log || true)
+            echo "::warning title=tsc errors::$N typecheck error(s)"
+            { echo "- 🟠 **$N tsc error(s)** (first 20):"; echo '```'; grep -E 'error TS' tsc.log | head -20; echo '```'; } >> "$OUT"
+          fi
+          tail -n +1 "$OUT" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Surface the model output in the job log (the action otherwise hides
+          # it, which masked a turn-1 model error). Safe to drop once stable.
+          show_full_output: true
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+            BASE BRANCH: ${{ github.event.pull_request.base.ref }}
+
+            You are an Anthropic-grade senior engineer reviewing this PR for
+            lighthouse_v2. Bar: "best or nothing" — approving a known-mediocre
+            change is worse than flagging it.
+
+            FIRST, read these for context (don't re-derive what they already give you):
+            - `det-findings.md` (working dir) — scripted migration-collision +
+              comment-hygiene + tsc results. Fold every item in; trust it.
+            - `CLAUDE.md` (repo root) — the project's law. Review against it.
+            - `lighthouse_v2/docs/improvements/pr-review-prompt.md` — the review SOP,
+              IF it exists (it may be absent; don't stall).
+            - the newest files in `lighthouse_v2/docs/improvements/reviews/` — prior
+              reviews, for continuity / re-review (don't re-raise resolved findings).
+            - existing PR comments (`gh pr view <PR> --comments`) — do NOT re-flag
+              anything already raised.
+            - the `v2-verify` check result (`gh pr checks <PR>`) — the authoritative
+              migration/schema/test gate. Fold its verdict in; note if still pending.
+              Do NOT re-run the DB suite here.
+
+            THEN review on top. HARD SCOPE: only `lighthouse_v2/`; ignore the v1
+            `packages/` tree.
+
+            Review the change's BLAST RADIUS — never just the diff hunks, never the
+            whole repo. That is: the changed files in full, PLUS the specific code
+            each change implicates — the schema/types/migrations it references, the
+            functions it calls and that call it, sibling files for convention, and
+            cross-file invariants it could break (migration-number space, unique
+            indexes, a claw's grants/audit). The best findings live OUTSIDE the diff
+            — e.g. a seed that collides with a schema unique-index, or a migration
+            number another branch already merged — so chase those. But do NOT audit
+            unrelated subsystems just because they exist. Use Grep/Glob/Read to
+            FOLLOW the change, not to wander.
+
+            Anchor EVERY finding to file:line (no anchor = not a finding). Severity
+            🔴 blocker / 🟠 strong / 🟡 nit, calibrated to real impact (don't inflate;
+            10/10 = the worst real prod incident). Give a fix prescription, not just
+            "this is wrong". Lead with a one-line verdict.
+
+            Check these repo hard rules (CLAUDE.md §13); any violation is 🔴:
+            1.  Migration NNN strictly monotonic + collision-free vs the base
+                (see det-findings.md). Schema dump regenerated if migrations changed.
+            2.  Every user-facing Slack post goes through `gatedSlackPost` WITH an
+                `intent`; any direct `chat.postMessage` (web-api/fetch) = 🔴.
+            3.  4-axis classification at every `core.events` INSERT
+                (classification × audience_kind × personal_owner_id × consent).
+            4.  Every communicate/write/destructive claw emits ≥1 domain `ctx.audit`.
+            5.  Claws are `export const x: Claw<TArgs,TValue> = { id, class, description, invoke }`
+                — not a bare `async function invoke`.
+            6.  `ctx.sql` inside claws (not `openDb()`), except the documented
+                bounded-pool backfill case.
+            7.  `defaults.ts` at connector root; magic numbers live there.
+            8.  Append-only at the DB (`REVOKE UPDATE, DELETE` on event-class tables);
+                app-side audit sequence is `MAX+1` under a per-tenant advisory lock.
+            9.  No swallowed try/catch; SQLSTATE over PG-error string-matching.
+            10. `bypass: 'system_ack_only'` needs a one-line justification.
+            11. Bug fixes ship with a failing-test-first (not "tests later").
+            12. No imports from the v1 tree; lighthouse_v2 stays isolated.
+            13. Comment hygiene (see det-findings.md): review-IDs (`// B3 fix —`,
+                `// R2-S1:`), PR refs, "fix per review", roadmap/phase narration,
+                commit-message restatement, and multi-line "what" preambles are 🔴.
+                Code is not the lineage surface.
+            14. Migrations are STRUCTURE-ONLY (see det-findings.md): no top-level
+                row-DML and no tenant-focused/hardcoded data (tenant UUID sentinels,
+                slug `'fastcode'`, org domains `fastcode.ai`, company names/emails).
+                All such data lives in `data/seed/`.
+            15. Seed split: `data/seed/NN-{catalog|company}-*`. `catalog-*` is
+                tenant-agnostic — resolves the tenant via
+                `current_setting('app.tenant_slug')`, never a hardcoded `'fastcode'`
+                or UUID; the tenant UUID literal lives ONLY in `01-company-tenant.sql`.
+                Company-specific rows (people, identities, org, routing, operator)
+                live ONLY in `company-*`.
+            16. External-dependency seeds (DayOne API, `connector_config`, `cron_jobs`
+                that fire daemons/ticks) MUST self-skip without creds (cf.
+                `06b-company-dayone-bootstrap.ts`) AND be disabled for CI by
+                `scripts/db-ci-quiesce.ts`. One added without updating the quiesce
+                step (det-findings flags this) is 🔴.
+            17. Operator is pointer-based: `is_operator=true` → the structural grant
+                in `07-company-actor-roles.sql` (one per tenant via
+                `actors_one_operator_per_tenant`). No hardcoded per-actor operator
+                grant; the operator must be `a-arjun` or `a-naren`.
+
+            BEFORE POSTING: re-read your top 3 findings against the actual code —
+            kill any you can't stand behind with a file:line. Don't inflate; a wall
+            of 🟡 buries the real 🔴. Quality over volume.
+
+            POST — do this in a FEW cheap steps; don't burn turns hand-assembling
+            the body inline. The summary is a STICKY comment (one per PR, edited in
+            place, NEVER one-per-run). Steps:
+              1. Use the `Write` tool to save the full markdown body (template below)
+                 to `review-body.md` in the working dir. Its FIRST line is the literal
+                 marker `<!-- claude-review -->`.
+              2. Find the existing marked comment:
+                   PR=${{ github.event.pull_request.number }}
+                   REPO=${{ github.repository }}
+                   id=$(gh api "repos/$REPO/issues/$PR/comments" \
+                          --jq 'map(select(.body|contains("<!-- claude-review -->")))|last|.id // empty')
+              3. If $id is set → edit in place:
+                   gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@review-body.md
+                 else → create it once:
+                   gh pr comment "$PR" --body-file review-body.md
+            ALWAYS post from `review-body.md` via `--body-file` / `-F body=@…` — never
+            inline a multi-line body into `--body "..."`. NEVER a plain create when the
+            marked comment already exists (it stacks). Post inline findings BEFORE this.
+
+            Write the body as real GitHub-flavored MARKDOWN — keep the literal
+            `#`/`*` characters and the emojis; render actual `##`/`###` headings
+            and `**bold**`. Do NOT flatten to plain text or `Label: none` lines.
+            Use EXACTLY this structure:
+
+              <!-- claude-review -->
+              ## 🤖 Automated review — <one-line verdict>
+
+              `Reviewed <short-sha>`
+
+              ### 🔴 Blockers
+              - `path:line` — problem → fix
+              _(or `_None._` on its own line)_
+
+              ### 🟠 Strong suggestions
+              - `path:line` — problem → fix
+              _(or `_None._`)_
+
+              ### 🟡 Nits
+              - `path:line` — note
+              _(or `_None._`)_
+
+              ### 📝 Notes
+              - non-blocking observations: CI/`v2-verify` status, branch-behind,
+                what's implemented well — one line each
+
+              ---
+              <sub>Updates in place on each push.</sub>
+
+            Rules: one line per bullet; write `_None._` under any severity heading
+            with no findings (keep the heading); never drop the `##`/`###` headings;
+            don't restate the diff or the PR description.
+
+            For line-anchored findings use `mcp__github_inline_comment__create_inline_comment`
+            (`confirmed: true`). You already read the existing PR comments above —
+            do NOT re-post an inline finding that's already on the PR; add only NEW
+            ones. Only post GitHub comments — never emit the review as chat messages.
+
+          claude_args: |
+            --model claude-sonnet-5
+            # 50 was not enough headroom for a multi-file PR: the review would
+            # spend its budget reading blast radius, post its inline findings,
+            # then die at turn 51 with the sticky summary comment unwritten — a
+            # red check and no verdict, even though the real findings existed.
+            --max-turns 80
+            --allowedTools "Read,Grep,Glob,Write,mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh api:*),Bash(git diff:*),Bash(git log:*),Bash(git ls-tree:*),Bash(cat:*)"

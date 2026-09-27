@@ -1,0 +1,75 @@
+name: CI fleet
+
+# Checks for ops/ci-fleet — the runner fleet every workflow here runs on — and for the
+# workflows' side of that arrangement. It runs only when one of the two changes; the rest
+# of the repository is ci.yml's. Every job runs on the fleet behind the fork guard, like
+# every other job here (ops/ci-fleet/README.md).
+
+on:
+  push:
+    branches: [main]
+    paths: ["ops/ci-fleet/**", ".github/workflows/**"]
+  pull_request:
+    branches: [main]
+    paths: ["ops/ci-fleet/**", ".github/workflows/**"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  workflows:
+    name: Every workflow job runs on the fleet behind the fork guard
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # astral-sh/setup-uv v7.6.0
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+
+      # PyYAML and pytest at the versions billy-meeting-bot/service/uv.lock resolves, so
+      # the repository runs one version of each.
+      - name: The workflows comply
+        run: uv run --no-project --with pyyaml==6.0.3 python ops/ci-fleet/check_workflows.py
+
+      - name: The check reports what it should
+        run: uv run --no-project --with pyyaml==6.0.3 --with pytest==9.1.1 pytest -p no:cacheprovider ops/ci-fleet/tests
+
+  scripts:
+    name: CI fleet — shellcheck and bats
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # Ubuntu 24.04's shellcheck and bats: their versions are fixed by the runner image's
+      # digest, like everything else the job container starts with.
+      - name: Install shellcheck and bats
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck bats
+
+      - name: shellcheck
+        run: shellcheck ops/ci-fleet/*.sh ops/ci-fleet/lib/*.sh ops/ci-fleet/tests/*.bash ops/ci-fleet/tests/*.bats
+
+      # The suites drive the job's own Docker daemon, the way the fleet drives the host's.
+      - name: bats
+        run: bats ops/ci-fleet/tests
+
+  environment:
+    name: CI fleet — a job container gives workflows what they rely on
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # Builds both images from this checkout, starts a job pair from them exactly as the
+      # supervisor does, and asserts inside it everything the workflows here depend on.
+      # A Dependabot bump of either image's digest is proven here before it can merge.
+      - name: Build the images and verify a job started from them
+        run: ops/ci-fleet/verify-environment.sh --build
+        env:
+          BILLY_CI_RUN_DIR: ${{ runner.temp }}/billy-ci

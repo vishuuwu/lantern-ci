@@ -1,0 +1,75 @@
+# Migration sequence integrity — a FAST, DB-free pre-merge gate that catches
+# duplicate / gapped migration NNNs (e.g. two PRs each grabbing `061`) before
+# they pile up on `staging`.
+#
+# Why this exists separately from v2-verify:
+#   - v2-verify already runs `db:setup` + the integrity test, but it spins up
+#     Postgres, installs the full toolchain, seeds, lints and runs the whole
+#     suite — minutes of work. This job is just `bun install` + one filesystem
+#     test (no Postgres service), so it's seconds, and it's cheap enough to be a
+#     REQUIRED status check on every PR.
+#   - The collision only exists once BOTH colliding PRs land on `staging`; each
+#     PR alone is clean. To actually block it, pair this check with branch
+#     protection "Require branches to be up to date before merging" on `staging`
+#     and `main` — that forces the second PR to re-test against the post-merge
+#     base, where the duplicate NNN finally surfaces.
+#
+# The check itself is the single source of truth — `discoverMigrations()` throws
+# on a duplicate/gapped NNN, and runner.migrations-integrity.test.ts pins that.
+
+name: migration-integrity
+
+on:
+  pull_request:
+    branches: [staging, main]
+    paths:
+      - 'lighthouse_v2/data/migrations/**'
+      - 'lighthouse_v2/scripts/_lib/runner.ts'
+      - 'lighthouse_v2/scripts/_lib/runner.migrations-integrity.test.ts'
+      - '.github/workflows/migration-integrity.yml'
+  push:
+    branches: [staging, main]
+    paths:
+      - 'lighthouse_v2/data/migrations/**'
+      - 'lighthouse_v2/scripts/_lib/runner.ts'
+      - 'lighthouse_v2/scripts/_lib/runner.migrations-integrity.test.ts'
+      - '.github/workflows/migration-integrity.yml'
+
+concurrency:
+  group: migration-integrity-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  migration-integrity:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, lighthouse-ci]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          # Pin (NOT `latest`): `latest` makes setup-bun resolve the version via
+          # api.github.com/repos/oven-sh/bun/git/refs/tags, which hard-fails the job
+          # whenever GitHub's REST API is degraded (seen 2026-07-16). An exact version
+          # downloads the release asset directly (github.com releases CDN), skipping
+          # that API lookup. Bump deliberately.
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        working-directory: lighthouse_v2
+        # Retried: fresh container every run, nothing cached between jobs — a
+        # "Fail extracting tarball" is un-root-caused and not network (see
+        # v2-verify.yml's identical step). Still fails loud if all three miss.
+        run: |
+          for attempt in 1 2 3; do
+            bun install --frozen-lockfile && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            echo "bun install failed (attempt $attempt/3) — retrying in 10s…"
+            sleep 10
+          done
+
+      - name: Migration sequence integrity (no duplicate / gapped NNN)
+        working-directory: lighthouse_v2
+        run: bun test scripts/_lib/runner.migrations-integrity.test.ts

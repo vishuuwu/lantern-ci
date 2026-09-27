@@ -69,7 +69,7 @@ spec:
 | `RunnerRegistered` | scale set created, listener session live | — |
 | `CanaryPassed` | passive by default: first real job completes on Lantern. Opt-in active: `workflow_dispatch` on a workflow you name | "No job assigned in 30 min after a push; check the labels above." |
 
-**Switching is a toggle.** Repos that already use self-hosted labels need **zero changes**, because Lantern registers those labels. Repos still on `ubuntu-latest` get one optional one-line PR, `runs-on: ${{ vars.LANTERN_RUNNER || 'ubuntu-latest' }}`. After that, `lanternctl cutover` and `lanternctl rollback` just set or delete the repo variable. Required-check names are unaffected because they come from job names.
+**Switching is a toggle.** Repos that already use self-hosted labels need **zero changes**, because Lantern registers those labels. Repos still on `ubuntu-latest` get one optional one-line PR, `runs-on: ${{ fromJSON(vars.LANTERN_RUNNER || '"ubuntu-latest"') }}`. After that, `lanternctl cutover` and `lanternctl rollback` just set or delete the repo variable. Required-check names are unaffected because they come from job names.
 
 ## 5. Scope boundaries
 

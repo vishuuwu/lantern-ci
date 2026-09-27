@@ -1,0 +1,564 @@
+name: CI
+
+# Every job runs on this repository's own runner fleet behind the fork guard;
+# ops/ci-fleet/README.md says why both, and ops/ci-fleet/check_workflows.py fails CI
+# for a job that lacks either. Actions are pinned by commit SHA, per
+# docs/security/scanning.md: a tag can be moved to a different commit, so a tag pin is
+# only as trustworthy as the action author's account.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel in-flight runs on the same branch when a new push lands.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Default to read-only — individual jobs widen as needed (e.g. the
+# secret-scan job adds `pull-requests: read`).
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # Which areas this pull request touches. Every other job carries `needs: [changes]`
+  # and runs only when its area is on, so a change to the bot's patchers does not run
+  # the backend's tests or build the frontend. A push, a schedule and a change to the
+  # workflows or to ops/ci-fleet/ turn every area on. ops/ci-fleet/changed_areas.py has
+  # the rules and their tests.
+  changes:
+    name: Which areas this change touches
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, billy-ci]
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      backend: ${{ steps.areas.outputs.backend }}
+      frontend: ${{ steps.areas.outputs.frontend }}
+      meeting_bot_service: ${{ steps.areas.outputs.meeting_bot_service }}
+      meeting_bot_vexa: ${{ steps.areas.outputs.meeting_bot_vexa }}
+      meeting_bot_diariser: ${{ steps.areas.outputs.meeting_bot_diariser }}
+      postgres_image: ${{ steps.areas.outputs.postgres_image }}
+      app_code: ${{ steps.areas.outputs.app_code }}
+      dependencies: ${{ steps.areas.outputs.dependencies }}
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Decide from the pull request's files, or run everything
+        id: areas
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 ops/ci-fleet/changed_areas.py
+          --event "${{ github.event_name }}"
+          --repository "${{ github.repository }}"
+          --pull-request "${{ github.event.pull_request.number }}"
+
+  lint:
+    name: Lint + format
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.backend == 'true'
+    runs-on: [self-hosted, billy-ci]
+    # pyproject.toml lives under backend/ since the /backend + /frontend
+    # split in 0c2ea65. uv must run from there to find the project.
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install uv
+        # astral-sh/setup-uv v7.6.0
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install ${{ env.PYTHON_VERSION }}
+
+      - name: Sync deps
+        run: uv sync --group dev
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+  typecheck:
+    name: Mypy
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.backend == 'true'
+    runs-on: [self-hosted, billy-ci]
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          enable-cache: true
+
+      - run: uv python install ${{ env.PYTHON_VERSION }}
+      # Runtime extras must be installed for mypy to resolve fastapi /
+      # sqlalchemy / boto3 / etc. — `uv sync --group dev` alone only
+      # pulls dev tooling, not the runtime third-party deps the
+      # imports in `lighthouse_meeting/` need to type-check.
+      - run: uv sync --group dev --extra db --extra server --extra calendar --extra storage
+      - run: uv run mypy lighthouse_meeting/
+
+  secret-scan:
+    name: Gitleaks
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, billy-ci]
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0   # gitleaks scans full history
+      # gitleaks/gitleaks-action v3.0.0
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  tests:
+    name: Tests
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.backend == 'true'
+    runs-on: [self-hosted, billy-ci]
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      # Matches the docker-mapped port below. Tests read either
+      # TEST_DATABASE_URL or DATABASE_URL (see backend/tests/**/conftest.py).
+      TEST_DATABASE_URL: postgresql://lighthouse:lighthouse_test@localhost:5432/lighthouse_test
+      DATABASE_URL: postgresql://lighthouse:lighthouse_test@localhost:5432/lighthouse_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # The baseline migration `2026_05_06_0001_baseline_phase0.py` calls
+      # `CREATE EXTENSION pg_uuidv7` + `CREATE EXTENSION vector`, both
+      # of which require .so files that are NOT shipped with the stock
+      # `postgres:17` image. We build the custom image from
+      # `docker/postgres/Dockerfile` (which layers pg_uuidv7 +
+      # postgresql-17-pgvector on top of fboulnois/pg_uuidv7) and run
+      # it manually with `docker run`. GitHub Actions's top-level
+      # `services:` block only accepts pre-built images, so we can't
+      # use it for an image built in-job — hence the manual lifecycle.
+      - name: Build custom postgres image
+        run: docker build -t lighthouse-postgres:ci ../docker/postgres/
+
+      - name: Start postgres
+        run: |
+          docker run -d --name pg \
+            -e POSTGRES_USER=lighthouse \
+            -e POSTGRES_PASSWORD=lighthouse_test \
+            -e POSTGRES_DB=lighthouse_test \
+            -p 5432:5432 \
+            lighthouse-postgres:ci
+          # Block until the server is accepting connections; the
+          # baseline migration touches every extension on first run, so
+          # a slow first-boot Postgres breaks alembic upgrade.
+          for i in {1..60}; do
+            if docker exec pg pg_isready -U lighthouse -d lighthouse_test; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Postgres did not become ready in 120s" >&2
+          docker logs pg >&2 || true
+          exit 1
+
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          enable-cache: true
+
+      - run: uv python install ${{ env.PYTHON_VERSION }}
+      - run: uv sync --group dev --extra db --extra server --extra calendar --extra storage
+
+      - name: Run Alembic migrations
+        run: uv run alembic upgrade head
+
+      - name: Run pytest
+        run: uv run pytest -v tests/
+
+  # ---------------------------------------------------------------------
+  # A checkout has to work on any machine. A committed symlink that points
+  # outside the repository resolves on exactly one box and dangles on every
+  # other; CLAUDE.md forbids it, and this is what makes that a check rather
+  # than a hope.
+  # ---------------------------------------------------------------------
+  symlinks-stay-inside:
+    name: No symlink points outside the repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Every committed symlink resolves inside the checkout
+        run: |
+          set -euo pipefail
+          root="$(pwd -P)"
+          bad=0
+          while IFS=$'\t' read -r meta path; do
+            [[ "$meta" == 120000\ * ]] || continue
+            target="$(readlink "$path")"
+            if [[ "$target" == /* || "$(realpath -m "$path")" != "$root"/* ]]; then
+              echo "::error file=$path::symlink to '$target' leaves the repository"
+              bad=1
+            fi
+          done < <(git ls-files -s)
+          if [[ "$bad" == 1 ]]; then exit 1; fi
+          echo "every committed symlink stays inside the repository"
+
+  # ---------------------------------------------------------------------
+  # The meeting bot. Everything above this line runs against `backend/`
+  # only, so until these jobs existed a green tick on a meeting-bot pull
+  # request said nothing about the code it changed.
+  # ---------------------------------------------------------------------
+
+  meeting-bot-service:
+    name: Meeting bot — control plane
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.meeting_bot_service == 'true'
+    runs-on: [self-hosted, billy-ci]
+    defaults:
+      run:
+        working-directory: billy-meeting-bot/service
+    env:
+      # tests/conftest.py defaults to the compose Postgres on 55441, which does not
+      # exist on a runner. It creates its own per-process database on whatever server
+      # this names, and drops it at the end.
+      BILLY_TEST_DATABASE_URL: postgresql+asyncpg://billy:billy@127.0.0.1:5432/billy_service_test
+    services:
+      postgres:
+        # The same digest deploy/docker-compose.service.yml pins, so the suite runs
+        # against the server the stack runs.
+        image: postgres:17-alpine@sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73
+        env:
+          POSTGRES_USER: billy
+          POSTGRES_PASSWORD: billy
+          POSTGRES_DB: billy_service_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U billy -d billy_service_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # The uv version is the one service/Dockerfile copies in, so the lock is checked
+      # here by the same resolver that builds the image.
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: "0.12.11"
+          enable-cache: true
+
+      # No version argument: uv reads service/.python-version, which is the same pin
+      # the service image builds against.
+      - name: Set up the pinned Python
+        run: uv python install
+
+      # The unattended sign-in suite signs through the xmlsec1 BINARY, and the media
+      # suite shells out to ffmpeg and ffprobe; no Python package provides any of them.
+      # Without them those tests skip themselves — and the check after pytest fails the
+      # job, rather than a run missing that proof reading green.
+      - name: Install xmlsec1 and ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xmlsec1 ffmpeg
+
+      # `--extra sso` for the same reason: the service image installs it, so the suite
+      # runs against what ships.
+      - name: Sync from the lockfile
+        run: uv sync --locked --extra sso
+
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy billy_meeting_bot/
+      # `live` is excluded by addopts — a CI run must never try to join a meeting.
+      - run: uv run pytest -v --junitxml=pytest-report.xml
+
+      # A skip is a failure here, with one named exception. Every other skip condition
+      # in this suite is something this job is set up to satisfy — the database, the
+      # sso extra, xmlsec1, ffmpeg — so such a skip means the setup above broke, and
+      # the tests it hid ran nowhere. A run with 33 of them skipped has already been
+      # reported as clean once.
+      #
+      # The exception is the media suite's staged recordings. `prod-sessions` are real
+      # customer meetings and `live-sessions` were recorded by the stack itself; they
+      # live under ~/billy-fixtures on the machine that captured them and must never
+      # be committed, so on a runner those tests cannot run. They are allowed by the
+      # exact reason their skip carries — any other reason, from any test, still fails.
+      - name: Nothing was skipped that could have run
+        run: |
+          uv run python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          ALLOWED = ("production sessions not on this box", "live sessions not on this box")
+
+          root = ET.parse("pytest-report.xml").getroot()
+          allowed, unexpected = [], []
+          for case in root.iter("testcase"):
+              for skip in case.findall("skipped"):
+                  if skip.get("type") == "pytest.xfail":
+                      continue
+                  message = (skip.get("message") or "").strip()
+                  line = f"{case.get('classname')}::{case.get('name')} — {message}"
+                  (allowed if message.startswith(ALLOWED) else unexpected).append(line)
+          if unexpected:
+              print(f"::error::{len(unexpected)} skipped — each one is a test that ran nowhere:")
+              print("\n".join(f"  {line}" for line in unexpected))
+              sys.exit(1)
+          total = sum(1 for _ in root.iter("testcase"))
+          print(f"{total} test cases; {len(allowed)} skipped for want of the staged recordings, none otherwise")
+          PY
+
+  meeting-bot-patchers:
+    name: Meeting bot — patcher suite
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.meeting_bot_vexa == 'true'
+    runs-on: [self-hosted, billy-ci]
+    defaults:
+      run:
+        working-directory: billy-meeting-bot
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # oven-sh/setup-bun v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version-file: billy-meeting-bot/.bun-version
+
+      # The pin is enforced by the same script the Makefile's bun targets use, so a
+      # runner that silently resolved a different bun fails here rather than reporting
+      # a verification result from a tool nothing pinned.
+      - run: vexa/require-bun.sh
+
+      - run: bun install --frozen-lockfile
+      # deploy/sync.test.ts runs `make sync` for real, and the runner image carries no rsync.
+      - name: Install rsync
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rsync
+      # The selector suite drives a real Chromium through the same playwright-core the image
+      # ships: a Playwright selector is only proven by the engine that parses and runs it.
+      - run: bun node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell
+      # No container on a runner: the suites that grep a running bot skip themselves.
+      # BILLY_REQUIRE_BROWSER turns the selector suite's "no browser here" skip into a failure,
+      # so CI cannot report the browser proof as passed without having run it.
+      # deploy/ holds the watchdog's suite, which drives the real script against stubs.
+      # 30 s per test, the bound build-image.sh gives its gate specs: bun's 5 s default timed
+      # out six unrelated specs on 2026-09-23 when this shared host ran at load 15 of 16.
+      - run: bun test --timeout 30000 vexa/ deploy/
+        env:
+          BILLY_REQUIRE_BROWSER: "1"
+
+  meeting-bot-dashboard:
+    name: Meeting bot — pool dashboard renders and its image serves
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.meeting_bot_service == 'true'
+    runs-on: [self-hosted, billy-ci]
+    defaults:
+      run:
+        working-directory: billy-meeting-bot
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # oven-sh/setup-bun v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version-file: billy-meeting-bot/.bun-version
+      - run: vexa/require-bun.sh
+      - run: bun install --frozen-lockfile
+
+      # render.js is pure, so its suite proves what the page shows for the API's real
+      # JSON without a browser; a field renamed on the service side turns it red here.
+      - run: bun test dashboard/
+
+      # The image the stack runs: nginx must accept the config, serve the page, and hand
+      # /api/<path> to the control plane as /<path>, query string included. The control
+      # plane is stood in for by a one-file server named billy-bot-api on the same
+      # network that echoes the path it was asked for; a proxy that swallowed the path
+      # (a `proxy_pass` with a variable and a URI does) would echo `/` and fail here.
+      - name: The dashboard image serves the page and forwards /api/ paths
+        run: dashboard/verify-image.sh billy-meeting-bot-dashboard:ci
+
+  meeting-bot-image:
+    name: Meeting bot — control-plane image honours the lock and starts
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.meeting_bot_service == 'true'
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # `uv sync --locked` inside the Dockerfile fails the build when uv.lock and
+      # pyproject.toml disagree, so this step is also the lock-freshness check.
+      - name: Build the control-plane image
+        run: docker build -t billy-meeting-bot-service:ci billy-meeting-bot/service
+
+      # The build succeeding is not enough: it would also succeed if someone dropped
+      # --locked and let uv re-resolve the ranges in pyproject.toml. This compares what
+      # the image actually installed against what the lockfile names, which is the bug
+      # that sat in this repository for months with a scanner reporting on a file the
+      # artifact had no relationship to.
+      - name: The image installs exactly what uv.lock names
+        run: billy-meeting-bot/deploy/verify-image-lock.sh billy-meeting-bot-service:ci
+
+      # Installing the right packages is still not starting. This runs alembic,
+      # billy-api and billy-worker exactly as compose names them, against a throwaway
+      # Postgres, and passes only when the API reports a working database and the
+      # worker has run a tick. A check that started the image with
+      # `--entrypoint python` passed on an image whose console scripts died with
+      # ModuleNotFoundError; the script's header says how.
+      - name: The image's console scripts start
+        run: billy-meeting-bot/deploy/verify-image-starts.sh billy-meeting-bot-service:ci
+
+  meeting-bot-diariser:
+    name: Meeting bot — diarisation job service (CPU path)
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.meeting_bot_diariser == 'true'
+    runs-on: [self-hosted, billy-ci]
+    # Every `uv run` below uses the environment the sync step built. Without this, uv
+    # re-syncs to the project's default — no extra — and swaps the CPU torch for the
+    # PyPI one with its CUDA wheels: gigabytes, which filled a runner's disk on
+    # 2026-09-24, and on a run with room tested the CPU path on CUDA torch.
+    env:
+      UV_NO_SYNC: "1"
+    defaults:
+      run:
+        working-directory: billy-meeting-bot/diarisation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          version: "0.12.11"
+          enable-cache: true
+
+      - name: Set up the pinned Python
+        run: uv python install
+
+      # The job service decodes every recording with ffmpeg; the audio tests need it.
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      # The CPU extra: a runner has no GPU, and this is the path a GPU-less deployment
+      # runs. `--locked` fails when uv.lock and pyproject.toml disagree.
+      - name: Sync from the lockfile
+        run: uv sync --locked --extra cpu
+
+      - name: The environment is the CPU build
+        run: uv run python -c "import torch, sys; v = torch.__version__; print(v); sys.exit(0 if v.endswith('+cpu') else f'torch {v} is not the CPU build the sync installed')"
+
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy billy_diariser
+
+      # Everything that needs no model weights: the API, auth, the queue, the version
+      # checks, the audio fetch, the hallucination filter, the word→cluster merge, the
+      # clustering. The model-running tests are `-m models` and are deselected here:
+      # they need the gated pyannote weights, which need HF_TOKEN. When that secret
+      # exists, drop the deselect and set BILLY_REQUIRE_MODELS=1 so a missing weight
+      # fails rather than skips.
+      - name: Tests that need no model weights
+        run: |
+          echo "::notice::the model-running tests (-m models) are deselected: they need the gated pyannote weights, which need an HF_TOKEN secret this repository does not carry; add it, drop the deselect and set BILLY_REQUIRE_MODELS=1 to run them"
+          uv run pytest -v -m "not models"
+
+  meeting-bot-diariser-image:
+    name: Meeting bot — diariser CPU image builds
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.meeting_bot_diariser == 'true'
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # `uv sync --locked` inside the Dockerfile is the lock-freshness check for the
+      # image. The GPU image is not built here: a runner has no GPU to prove it on, and
+      # its CUDA wheels are gigabytes; deploy/README.md says how to build it where it runs.
+      - name: Build the CPU image
+        run: docker build -f billy-meeting-bot/diarisation/Dockerfile.cpu -t billy-diariser:ci billy-meeting-bot/diarisation
+
+      # The image must start and refuse an empty key: that is the one startup rule a
+      # deployment can get wrong by omission.
+      - name: The image refuses to start without a key
+        run: |
+          set +e
+          out=$(docker run --rm -e DIARISER_API_KEY= billy-diariser:ci 2>&1)
+          rc=$?
+          set -e
+          echo "$out" | tail -5
+          if [[ $rc -eq 0 ]]; then echo "::error::started with no DIARISER_API_KEY"; exit 1; fi
+          echo "$out" | grep -q "DIARISER_API_KEY" || { echo "::error::did not name the missing key"; exit 1; }
+
+  # ---------------------------------------------------------------------
+  # The dashboard. Nothing above this line compiles a line of TypeScript,
+  # so until this job existed a green tick on a pull request that changed
+  # only `frontend/` said nothing about whether it still built.
+  # ---------------------------------------------------------------------
+
+  frontend:
+    name: Frontend — typecheck and build
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.frontend == 'true'
+    runs-on: [self-hosted, billy-ci]
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # actions/setup-node v6.4.0. `cache-dependency-path` is resolved from the workspace
+      # root, not from this job's working-directory, so it names frontend/ explicitly.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # `npm ci` and not `npm install`: it installs exactly what package-lock.json names
+      # and fails when the lock and package.json disagree, so this step is also the
+      # lock-freshness check — what `uv sync --locked` is for the Python jobs.
+      - run: npm ci
+
+      # `next build` only type-checks what it bundles. This covers the whole project, so
+      # a broken type in a module no route imports yet still fails here rather than on
+      # the day someone imports it.
+      - run: npx tsc --noEmit
+
+      - run: npm run build
+
+  # The one check to require on the branch: green when every job that ran passed, and
+  # a job skipped because its area was untouched counts as passed. `!cancelled()` makes
+  # it run after the others whatever they did; a failed `changes` fails it too.
+  gate:
+    name: CI gate
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !cancelled()
+    runs-on: [self-hosted, billy-ci]
+    needs: [changes, lint, typecheck, secret-scan, tests, symlinks-stay-inside, meeting-bot-service, meeting-bot-patchers, meeting-bot-dashboard, meeting-bot-image, meeting-bot-diariser, meeting-bot-diariser-image, frontend]
+    steps:
+      - name: Every job that ran passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["RESULTS"])
+          for job, info in sorted(needs.items()):
+              print(f"{info['result']:<9} {job}")
+          bad = [job for job, info in needs.items() if info["result"] not in ("success", "skipped")]
+          for job in sorted(bad):
+              print(f"::error::{job} finished {needs[job]['result']}")
+          sys.exit(1 if bad else 0)
+          PY
