@@ -1,0 +1,68 @@
+# CI gate for the diarisation service's Python test suite.
+#
+# v2-verify runs `bun test` (the TypeScript side) — it never ran the Python
+# `pytest` suite under meeting-bot/diarisation/service, so a break there (a stale
+# mock, a contract drift, the community-1 fallback regressing) was invisible to CI.
+# This job closes that gap.
+#
+# Scoped to diarisation changes only: the install is heavy (CPU torch + pyannote),
+# so a PR that doesn't touch diarise code doesn't pay for it.
+#
+# Runs the NON-slow suite (pytest.ini addopts already excludes `-m slow`): no GPU,
+# no HF token, no real model weights — the @slow end-to-end tests stay opt-in
+# (`pytest -m slow`) and are not run here.
+
+name: diarise-pytest
+
+on:
+  pull_request:
+    branches: [staging, main]
+    paths:
+      - 'lighthouse_v2/meeting-bot/diarisation/**'
+      - '.github/workflows/diarise-pytest.yml'
+  push:
+    branches: [staging, main]
+    paths:
+      - 'lighthouse_v2/meeting-bot/diarisation/**'
+      - '.github/workflows/diarise-pytest.yml'
+
+concurrency:
+  group: diarise-pytest-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, lighthouse-ci]
+    defaults:
+      run:
+        working-directory: lighthouse_v2/meeting-bot/diarisation/service
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ffmpeg (the diarise blocks decode all audio through it)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Setup Python 3.11 (matches the service Dockerfiles)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: lighthouse_v2/meeting-bot/diarisation/service/requirements.txt
+
+      - name: Install CPU torch (the default index pulls the multi-GB CUDA build)
+        # First + from the CPU index, so the `torch==2.7.1` line in requirements.txt
+        # below is already satisfied and pip does not re-resolve it to a CUDA wheel.
+        run: pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install service deps + pytest
+        run: |
+          pip install -r requirements.txt
+          pip install pytest==8.3.3
+
+      - name: Run the diarise pytest suite (non-slow)
+        # pytest.ini's addopts already applies `-m "not slow"`; slow (real-weights/GPU/
+        # HF-token) tests stay opt-in and are not run in CI.
+        run: python -m pytest -q

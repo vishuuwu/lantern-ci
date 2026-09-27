@@ -1,0 +1,39 @@
+# Continuous deployment to STAGING on every push to `staging`.
+#
+# Runs on a self-hosted runner registered on the staging host. Nothing about the
+# host is in this file: the runner label and the checkout directory are repository
+# variables (Settings → Secrets and variables → Actions → Variables):
+#   STAGING_RUNNER_LABEL   label given to the runner at registration
+#   STAGING_DEPLOY_DIR     the checkout deploy/onboard.sh was run from
+# The deploy SEQUENCE is deploy/deploy.sh (build → migrate → release → gate).
+name: deploy-staging
+
+on:
+  push:
+    branches: [staging]
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, "${{ vars.STAGING_RUNNER_LABEL }}"]
+    timeout-minutes: 30
+    env:
+      DEPLOY_DIR: ${{ vars.STAGING_DEPLOY_DIR }}
+    steps:
+      - name: Refuse an unconfigured target
+        run: |
+          if [ -z "$DEPLOY_DIR" ]; then echo "::error::set the repository variable STAGING_DEPLOY_DIR"; exit 1; fi
+          if [ ! -f "$DEPLOY_DIR/.env" ]; then echo "::error::$DEPLOY_DIR has no .env — run deploy/onboard.sh on the host first"; exit 1; fi
+
+      - name: Sync working tree to ${{ github.sha }}
+        run: |
+          cd "$DEPLOY_DIR"
+          git fetch --prune "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "+refs/heads/${{ github.ref_name }}:refs/remotes/origin/${{ github.ref_name }}"
+          git reset --hard "${{ github.sha }}"
+          echo "tree now at $(git rev-parse --short HEAD)"
+
+      - name: Deploy (build, migrate, release, health gate)
+        run: "$DEPLOY_DIR/deploy/deploy.sh"

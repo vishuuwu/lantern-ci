@@ -1,0 +1,48 @@
+# Deployment to PROD on every push to `main`. Merging staging → main is the
+# release; there is no separate click. workflow_dispatch stays for a manual re-run.
+#
+# Runs on a self-hosted runner registered on the production host. The host is
+# described by repository variables, not by this file:
+#   PROD_RUNNER_LABEL   label given to the runner at registration
+#   PROD_DEPLOY_DIR     the checkout deploy/onboard.sh was run from
+# `environment: production` records each deploy; adding required reviewers to
+# that environment turns it into an approval gate with no workflow change.
+name: deploy-prod
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, "${{ vars.PROD_RUNNER_LABEL }}"]
+    timeout-minutes: 30
+    environment: production
+    env:
+      DEPLOY_DIR: ${{ vars.PROD_DEPLOY_DIR }}
+    steps:
+      - name: Refuse non-main refs
+        run: |
+          if [ "${{ github.ref_name }}" != "main" ]; then
+            echo "::error::prod deploys 'main' only — you ran it on '${{ github.ref_name }}'"; exit 1
+          fi
+
+      - name: Refuse an unconfigured target
+        run: |
+          if [ -z "$DEPLOY_DIR" ]; then echo "::error::set the repository variable PROD_DEPLOY_DIR"; exit 1; fi
+          if [ ! -f "$DEPLOY_DIR/.env" ]; then echo "::error::$DEPLOY_DIR has no .env — run deploy/onboard.sh on the host first"; exit 1; fi
+
+      - name: Sync working tree to ${{ github.sha }}
+        run: |
+          cd "$DEPLOY_DIR"
+          git fetch --prune "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "+refs/heads/${{ github.ref_name }}:refs/remotes/origin/${{ github.ref_name }}"
+          git reset --hard "${{ github.sha }}"
+          echo "tree now at $(git rev-parse --short HEAD)"
+
+      - name: Deploy (build, migrate, release, health gate)
+        run: "$DEPLOY_DIR/deploy/deploy.sh"

@@ -1,0 +1,456 @@
+name: Security scan
+
+# Static analysis, dependency/container CVE scanning, licence inventory and
+# SBOM generation. Secret scanning lives in ci.yml (`secret-scan` job) and is
+# deliberately not duplicated here.
+#
+# Every job runs on this repository's own runner fleet behind the fork guard;
+# ops/ci-fleet/README.md says why both, and ops/ci-fleet/check_workflows.py fails
+# CI for a job that lacks either.
+#
+# Every action is pinned by full commit SHA, not by tag: a tag can be moved to
+# point at a different commit, so a tag pin is only as trustworthy as the
+# action author's account. docs/security/scanning.md maps each SHA to the tag
+# it was published as; bumping a pin means updating both.
+#
+# Scanners print their findings to the job log. Findings are NOT uploaded to
+# GitHub code scanning: that API requires Advanced Security, which this private
+# repository does not have, and every upload attempt is rejected with a 403.
+# They are not written to SARIF files either — SARIF is a machine format with
+# nothing here to consume it, and routing output into a file is how a failing
+# scan ends up reporting `exit code 1` and nothing else.
+#
+# `pull_request_target` is never used — it would expose repository secrets to
+# untrusted pull requests.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly catch-all so a CVE published after merge eventually fails CI
+    # without needing a code change.
+    - cron: "0 6 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Which areas this pull request touches. Every other job carries `needs: [changes]`
+  # and runs only when its area is on, so a change to the bot's patchers does not run
+  # the backend's tests or build the frontend. A push, a schedule and a change to the
+  # workflows or to ops/ci-fleet/ turn every area on. ops/ci-fleet/changed_areas.py has
+  # the rules and their tests.
+  changes:
+    name: Which areas this change touches
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, billy-ci]
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      backend: ${{ steps.areas.outputs.backend }}
+      frontend: ${{ steps.areas.outputs.frontend }}
+      meeting_bot_service: ${{ steps.areas.outputs.meeting_bot_service }}
+      meeting_bot_vexa: ${{ steps.areas.outputs.meeting_bot_vexa }}
+      postgres_image: ${{ steps.areas.outputs.postgres_image }}
+      app_code: ${{ steps.areas.outputs.app_code }}
+      dependencies: ${{ steps.areas.outputs.dependencies }}
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Decide from the pull request's files, or run everything
+        id: areas
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 ops/ci-fleet/changed_areas.py
+          --event "${{ github.event_name }}"
+          --repository "${{ github.repository }}"
+          --pull-request "${{ github.event.pull_request.number }}"
+
+  # ---------------------------------------------------------------------
+  # SAST — Semgrep with OSS rule packs.
+  # ---------------------------------------------------------------------
+  sast:
+    name: Semgrep (SAST)
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.app_code == 'true'
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python
+        # actions/setup-python v6.2.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep
+        # Semgrep must be new enough not to import `pkg_resources` on start-up.
+        # Releases around 1.95 pull an OpenTelemetry instrumentation package
+        # that imports it at module scope; setuptools 84 dropped the module
+        # entirely, so those releases now crash before scanning anything.
+        # Pinning setuptools<81 also works but only defers the problem.
+        run: pip install "semgrep==1.176.1"
+
+      - name: Run Semgrep
+        # Rule packs cover Python OWASP Top Ten, JWT pitfalls, and the broad
+        # `p/python` baseline. Findings rated ERROR fail the job; WARNING-rated
+        # findings are printed but don't block.
+        #
+        # The `p/sqlalchemy` pack we used to include was withdrawn upstream and
+        # now 404s from semgrep.dev, which makes semgrep exit 7 ("invalid
+        # configuration"). The rules we relied on it for (raw-SQL injection,
+        # untrusted text() interpolation) are covered by `p/python` +
+        # `p/owasp-top-ten`. Re-add a replacement here if one ships.
+        run: |
+          semgrep scan \
+            --config p/python \
+            --config p/owasp-top-ten \
+            --config p/jwt \
+            --severity ERROR \
+            --error \
+            backend/ frontend/
+
+  # ---------------------------------------------------------------------
+  # Container scanning — Trivy against the Postgres image we actually run.
+  # The backend has no Dockerfile yet; add a job here when one lands.
+  # ---------------------------------------------------------------------
+  container-scan:
+    name: Trivy (postgres image)
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.postgres_image == 'true'
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Docker Buildx
+        # docker/setup-buildx-action v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      - name: Build postgres image
+        run: |
+          docker build -t lighthouse-postgres:scan docker/postgres/
+
+      - name: Run Trivy on postgres image
+        # aquasecurity/trivy-action v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: lighthouse-postgres:scan
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+
+  # ---------------------------------------------------------------------
+  # Filesystem scanning — Trivy against the repo, which picks up CVEs in
+  # backend/uv.lock and frontend/package-lock.json.
+  # ---------------------------------------------------------------------
+  fs-scan:
+    name: Trivy (fs)
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.dependencies == 'true'
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Trivy fs scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+          # Trivy only auto-discovers the plain-text `.trivyignore`, not the
+          # YAML form, and the YAML form is what carries the per-CVE
+          # justification and review date. Naming it explicitly is what makes
+          # those entries take effect.
+          trivyignores: .trivyignore.yaml
+
+  # ---------------------------------------------------------------------
+  # Licence inventory — pip-licenses (Python) + license-checker (npm).
+  # Non-blocking; the artifact is the deliverable.
+  # ---------------------------------------------------------------------
+  licenses:
+    name: License inventory
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.dependencies == 'true'
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node
+        # actions/setup-node v6.4.0
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "20"
+
+      - name: Install uv
+        # astral-sh/setup-uv v7.6.0. Used to materialise the locked runtime
+        # deps from backend/uv.lock into a venv.
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          enable-cache: true
+
+      - name: Python dependency licences
+        # Runtime deps only (no dev group), installed into a throwaway venv so
+        # pip-licenses can see them. backend/uv.lock is the dependency source
+        # of truth — the root requirements.txt was a stale compat shim and is
+        # gone. A failure here means a dep ships no licence classifier, which
+        # is worth a warning but not a broken build.
+        working-directory: backend
+        run: |
+          uv export --no-dev --format requirements-txt > /tmp/req.txt
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip
+          pip install -r /tmp/req.txt || true
+          pip install "pip-licenses==5.0.0"
+          pip-licenses --format=json --with-urls --with-license-file > ../python-licenses.json || true
+
+      - name: Diariser dependency licences
+        # The transcription job service is its own runtime with its own lockfile
+        # (torch, pyannote, faster-whisper); the backend's inventory does not see it.
+        # `uv sync` installs it exactly as its CI job does — the locked CPU extra, from
+        # the pytorch index pyproject.toml names, on the interpreter .python-version
+        # pins — which `pip install -r` of an export cannot: the export drops the index,
+        # PyPI has no `+cpu` torch, and a runner's default Python is not 3.11. pip-licenses
+        # reads that environment from outside it (`--python`), so the inventory holds the
+        # job service's packages and not its own. No `|| true`: an install that fails
+        # fails this step, rather than leaving an inventory that is quietly empty.
+        working-directory: billy-meeting-bot/diarisation
+        run: |
+          uv sync --locked --no-dev --extra cpu
+          uvx --from pip-licenses==5.0.0 pip-licenses --python .venv/bin/python \
+            --format=json --with-urls --with-license-file > ../../diariser-licenses.json
+          python3 - ../../diariser-licenses.json <<'PY'
+          import json, sys
+          names = {p["Name"] for p in json.load(open(sys.argv[1]))}
+          missing = {"torch", "pyannote.audio", "faster-whisper"} - names
+          if missing:
+              sys.exit(f"::error::the diariser inventory lacks {sorted(missing)}; it did not read the job service's environment")
+          print(f"{len(names)} diariser packages inventoried")
+          PY
+
+      - name: npm dependency licences
+        if: hashFiles('frontend/package-lock.json') != ''
+        working-directory: frontend
+        run: |
+          npm ci --ignore-scripts
+          npx --yes license-checker@25.0.1 --json > ../npm-licenses.json || true
+
+      - name: Upload licence inventory
+        # actions/upload-artifact v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: licenses
+          path: |
+            python-licenses.json
+            diariser-licenses.json
+            npm-licenses.json
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------
+  # SBOM generation — CycloneDX format. Per-build artifact upload.
+  # ---------------------------------------------------------------------
+  sbom:
+    name: SBOM (CycloneDX)
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.dependencies == 'true'
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "20"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          enable-cache: true
+
+      - name: Python SBOM (cyclonedx-py)
+        # Generate a runtime-only requirements file from backend/uv.lock and
+        # feed that to cyclonedx-py.
+        #
+        # cyclonedx-py 5.x renamed `--output-file` to `--outfile`. The old
+        # spelling silently parses as `--validate=False` and then dies on an
+        # unrecognised positional, which is how this step broke before.
+        working-directory: backend
+        run: |
+          uv export --no-dev --format requirements-txt > /tmp/req.txt
+          pip install "cyclonedx-bom==5.1.1"
+          cyclonedx-py requirements /tmp/req.txt --outfile ../sbom-python.cdx.json --output-format JSON
+
+      - name: Diariser SBOM (cyclonedx-py)
+        # The job service's own lockfile, exported as the CPU extra (same packages as
+        # the GPU build minus the CUDA wheels, which the lockfile also pins).
+        working-directory: billy-meeting-bot/diarisation
+        run: |
+          uv export --no-dev --extra cpu --format requirements-txt > /tmp/diariser-req.txt
+          cyclonedx-py requirements /tmp/diariser-req.txt --outfile ../../sbom-diariser.cdx.json --output-format JSON
+
+      - name: npm SBOM (cdxgen)
+        if: hashFiles('frontend/package.json') != ''
+        run: |
+          npx --yes @cyclonedx/cdxgen@11.0.5 -t npm -o sbom-frontend.cdx.json frontend/
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sbom
+          path: |
+            sbom-python.cdx.json
+            sbom-diariser.cdx.json
+            sbom-frontend.cdx.json
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------
+  # Container scanning — Trivy against the meeting bot's control-plane
+  # image. The filesystem scan below already covers
+  # billy-meeting-bot/service/uv.lock, and since service/Dockerfile
+  # installs with `uv sync --locked` that lock IS what the image ships —
+  # but the lock says nothing about the base image's OS packages or the
+  # ffmpeg the media path shells out to, which is what this covers.
+  # ---------------------------------------------------------------------
+  service-image-scan:
+    name: Trivy (meeting-bot control plane)
+    needs: [changes]
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.changes.outputs.meeting_bot_service == 'true'
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      - name: Build the control-plane image
+        run: docker build -t billy-meeting-bot-service:scan billy-meeting-bot/service
+
+      - name: Run Trivy on the control-plane image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: billy-meeting-bot-service:scan
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          trivyignores: .trivyignore.yaml
+
+  # ---------------------------------------------------------------------
+  # Accepted-CVE expiry. Every .trivyignore.yaml entry carries an
+  # `expired_at`, and Trivy silently stops honouring an entry once that
+  # date passes — which is the right behaviour, but it means an entry can
+  # sit there for months after the analysis behind it stopped being true
+  # and nobody is told until an unrelated scan turns red.
+  #
+  # This fails the moment a suppression is past its date, so the exception
+  # is re-made deliberately rather than expiring into an accident. An
+  # expiry that nothing reads is a comment.
+  # ---------------------------------------------------------------------
+  suppression-expiry:
+    name: Accepted CVEs are still in date
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, billy-ci]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12"
+
+      - name: Check every suppression's expiry date
+        run: |
+          python3 - <<'PY'
+          import datetime, pathlib, re, sys
+
+          path = pathlib.Path(".trivyignore.yaml")
+          if not path.exists():
+              print("no .trivyignore.yaml — nothing suppressed")
+              sys.exit(0)
+
+          # Parsed with a regex rather than PyYAML so this job needs no dependency
+          # install: the file's shape is fixed (`- id:` … `expired_at:`), and a
+          # malformed entry must fail loudly rather than be skipped.
+          text = path.read_text()
+          entries = re.findall(r"^\s*-\s*id:\s*(\S+)", text, re.M)
+          dates = re.findall(r"^\s*expired_at:\s*(\S+)", text, re.M)
+          if len(entries) != len(dates):
+              sys.exit(
+                  f"{path}: {len(entries)} suppressions but {len(dates)} expiry dates — "
+                  "every entry must carry `expired_at`, or Trivy honours it forever"
+              )
+
+          today = datetime.date.today()
+          expired, soon = [], []
+          for cve, raw in zip(entries, dates):
+              when = datetime.date.fromisoformat(raw.strip().strip('"\''))
+              if when <= today:
+                  expired.append(f"{cve} expired {when}")
+              elif (when - today).days <= 30:
+                  soon.append(f"{cve} expires {when}")
+
+          for line in soon:
+              print(f"::warning::{line} — re-check whether a fixed release now exists")
+          if expired:
+              print("::error::accepted CVEs are past their review date:")
+              for line in expired:
+                  print(f"  {line}")
+              sys.exit(
+                  "Re-check each one: if a fixed release exists, take it; if not, "
+                  "update the statement and set a new expired_at in the same change."
+              )
+          print(f"{len(entries)} suppressions, all in date")
+          PY
+
+  # The one check to require on the branch: green when every job that ran passed, and
+  # a job skipped because its area was untouched counts as passed. `!cancelled()` makes
+  # it run after the others whatever they did; a failed `changes` fails it too.
+  gate:
+    name: Security gate
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !cancelled()
+    runs-on: [self-hosted, billy-ci]
+    needs: [changes, sast, container-scan, fs-scan, licenses, sbom, service-image-scan, suppression-expiry]
+    steps:
+      - name: Every job that ran passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["RESULTS"])
+          for job, info in sorted(needs.items()):
+              print(f"{info['result']:<9} {job}")
+          bad = [job for job, info in needs.items() if info["result"] not in ("success", "skipped")]
+          for job in sorted(bad):
+              print(f"::error::{job} finished {needs[job]['result']}")
+          sys.exit(1 if bad else 0)
+          PY

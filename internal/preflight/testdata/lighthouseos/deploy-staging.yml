@@ -1,0 +1,54 @@
+# Continuous deployment to STAGING on every push to `staging`.
+#
+# Same on-prem model as deploy-prod.yml: runs on the self-hosted runner on the
+# shakaal box, registered AS the `lhos` service user, deploying the lhos-owned
+# staging checkout at /opt/lhos/staging/lighthouseOS (tmux session lhos-staging,
+# serving staging.lighthouse.fastcode.ai). No approval gate — staging moves fast;
+# the human gate is on prod (deploy-prod.yml).
+#
+# The deploy SEQUENCE lives in lighthouse_v2/deploy/deploy-prod.sh (env-driven, so
+# the same script serves both envs — it reads session/ports/domain from the env's
+# .env). This workflow only syncs the long-lived checkout to the pushed commit,
+# then runs that freshly-pulled script.
+name: deploy-staging
+
+on:
+  push:
+    branches: [staging]
+    paths:
+      - 'lighthouse_v2/**'
+      - '.github/workflows/deploy-staging.yml'
+
+# One staging deploy at a time, never cancel mid-flight (a deploy may be partway
+# through a migration/restart). Queue them.
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, lighthouse-staging]
+    timeout-minutes: 25
+
+    env:
+      LHOS_DEPLOY_DIR: /opt/lhos/staging/lighthouseOS
+
+    # Login shell so the runner (running AS lhos) sources lhos's ~/.profile —
+    # puts bun on PATH and LHOS_NODE_BIN=/opt/node22/bin for the frontend build.
+    defaults:
+      run:
+        shell: "bash -leo pipefail {0}"
+
+    steps:
+      # NOT actions/checkout — we deploy the long-lived lhos checkout that
+      # tmux-up.sh points at, not the runner's _work dir. Sync THAT to the commit,
+      # fetching with the workflow's own token so lhos needs no GitHub creds.
+      - name: Sync working tree to ${{ github.sha }}
+        run: |
+          cd "$LHOS_DEPLOY_DIR"
+          git fetch --prune "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "+refs/heads/${{ github.ref_name }}:refs/remotes/origin/${{ github.ref_name }}"
+          git reset --hard "${{ github.sha }}"
+          echo "tree now at $(git rev-parse --short HEAD)"
+
+      - name: Deploy (install, build, migrate, restart, health-check)
+        run: "$LHOS_DEPLOY_DIR/lighthouse_v2/deploy/deploy-prod.sh"

@@ -1,0 +1,169 @@
+# CI gate for LighthouseOS — runs the same `bun run verify` that the local
+# pre-commit hook runs (--fast), but FULL: migrations apply, schema has no
+# drift / no partition-child bloat, typecheck is clean, and the test suite passes.
+#
+# This is the enforcement layer the pre-commit hook can't be: a teammate can
+# skip a local hook (never ran `hooks:install`, or `git commit --no-verify`),
+# but they cannot merge a PR that fails this job.
+#
+# Scoped to PRs/pushes that actually touch  — v1-only changes
+# don't pay for this.
+
+name: v2-verify
+
+on:
+  pull_request:
+    branches: [staging, main]
+  push:
+    branches: [staging, main]
+
+# The fleet is small, so a superseded run is not just wasted minutes — it holds a
+# slot a live PR is waiting for.
+concurrency:
+  group: v2-verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, lighthouse-ci]
+
+    # Postgres 17 + pgvector. Must be 17 so pg_dump output (and thus the
+    # committed data/schema/ snapshots) is byte-comparable with local dev.
+    # The pgvector/pgvector image = stock postgres:17 + the `vector` extension
+    # preinstalled — migration 005 (brain) does `CREATE EXTENSION vector` for
+    # the embeddings column; stock postgres:17 doesn't ship it.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: lighthouse
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # v2 scripts read LIGHTHOUSE_DATABASE_URL (distinct from v1's DATABASE_URL).
+      LIGHTHOUSE_DATABASE_URL: postgres://postgres:postgres@localhost:5432/lighthouse
+      # CI-only dummy — 32+ chars so pgcrypto token encryption works. Never a real key.
+      LIGHTHOUSE_TOKEN_ENCRYPTION_KEY: ci-dummy-key-not-secret-0123456789abcdef
+      # CI-only dummy — 32+ chars so runtime/auth/session.ts (dashboard cookie
+      # HMAC signing) works for tests that mint a session directly. Never a real key.
+      LIGHTHOUSE_SESSION_SECRET: ci-dummy-session-secret-not-real-0123456789abcdef
+      # The canonical data/seed set creates the Fastcode test workspace.
+      LIGHTHOUSE_TENANT_SLUG: fastcode
+      LIGHTHOUSE_TENANT_ID: 01900000-0000-7000-8000-000000000001
+      LIGHTHOUSE_TENANT_NAME: Fastcode
+      LIGHTHOUSE_TIMEZONE: Asia/Kolkata
+      LIGHTHOUSE_LOCALE: en-IN
+      LIGHTHOUSE_WORKSPACE_DOMAIN: fastcode.ai
+      # db-dump-schema.ts pins pg_dump to a Homebrew path by default; override
+      # for the Linux runner. Set after the pg17 client install step.
+      PG_DUMP_BIN: /usr/lib/postgresql/17/bin/pg_dump
+      # CI seeds and tests every module.
+      LIGHTHOUSE_MODULES: meetings,hiring,projects,finance,expense,sales,social,dayone,aim,smallest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install apt deps (pg17 client for pg_dump · ffmpeg + font for the live-ffmpeg specs)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            --fail https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+            https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-17
+          ${PG_DUMP_BIN} --version
+          # System binaries come from deploy/system-deps.sh — the SAME list the box
+          # installs and the deploy checks, so CI and prod cannot drift. Anything
+          # added there is picked up here with no workflow edit.
+          sudo apt-get install -y --no-install-recommends \
+            $(deploy/system-deps.sh --list | tr '\n' ' ') fonts-dejavu-core
+          # fonts-dejavu-core is CI-only: skills/meeting.stitch-join-captures/
+          # plan.ffmpeg.test.ts EXECUTES the argv that skill builds — a drawtext chain
+          # ffmpeg REJECTS still reads fine as a string, so only running it proves the
+          # reel gets its stamp. Not free to drop; without it that spec fails instead
+          # of self-skipping. → /usr/share/fonts/truetype/dejavu/DejaVuSans*.ttf
+          deploy/system-deps.sh --check
+          # The LinkedIn Scraper now runs inside deploy/social-browser's Docker
+          # image. Host Python, Playwright, Chrome policy and AppArmor installers
+          # are intentionally gone; bun run verify builds and tests the image path.
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          # Pin (NOT `latest`): `latest` resolves the version via
+          # api.github.com/repos/oven-sh/bun/git/refs/tags, which hard-fails the job
+          # when GitHub's REST API is degraded (seen 2026-07-16). An exact version
+          # downloads the release asset directly, skipping that API lookup.
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        # --frozen-lockfile: install EXACTLY what bun.lock pins. Fails if the
+        # lockfile is stale vs package.json — which is itself a useful check
+        # (someone changed deps without committing the updated lockfile).
+        #
+        # Retried: every run gets a fresh container with nothing cached, so a
+        # "Fail extracting tarball" is not stale local state. The cause is NOT
+        # network — the tarball fetches byte-identical and the failure rate is
+        # ~30% independent of filesystem, visible cores and network concurrency;
+        # it is un-root-caused, so this retry is a known band-aid, not an
+        # explanation. Still fails loud (exit 1) if all three attempts miss, so a
+        # genuinely broken lockfile is not masked.
+        run: |
+          for attempt in 1 2 3; do
+            bun install --frozen-lockfile && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            echo "bun install failed (attempt $attempt/3) — retrying in 10s…"
+            sleep 10
+          done
+
+      - name: Apply migrations
+        run: bun run db:setup
+
+      - name: Seed the tenant (data/seed/ — no people)
+        run: bun run db:seed
+
+      - name: Quiesce for CI (disable connectors + crons; prod/local keep them enabled)
+        run: bun run db:ci-quiesce
+
+      - name: Lint (A14 — no direct claw imports outside the gated path)
+        run: bun run lint
+
+      - name: Verify (migrations · schema bloat · schema drift · typecheck)
+        run: bun run verify
+
+      - name: Web build (the deploy's web:build — a frontend that does not compile fails here, not on the box)
+        env:
+          API_BACKEND_URL: http://localhost:8421
+        run: |
+          (cd frontend && bun install --frozen-lockfile)
+          bun run web:build
+
+      - name: Test suite
+        # Pin the seeded tenant (fixed UUID from data/seed/01-company-tenant.sql).
+        # The single-tenant-asserting DB suites (tldv.poll, gmail.resolve_parent_links)
+        # otherwise race test files that COMMIT temp tenants and trip
+        # "more than one tenants row exists" — LIGHTHOUSE_TENANT_ID is the
+        # resolver's own escape hatch for exactly this.
+        #
+        # `bun run test` (not bare `bun test`) so the timeout lives in
+        # package.json and CI cannot drift from what developers run. Bun's
+        # default 5s budget covers HOOKS too, and this runner is shared: a
+        # loaded box stretches the suite from ~305s to ~480s, at which point a
+        # DB fixture's beforeAll trips 5s and reds the build on an arbitrary
+        # file. bunfig's [test] timeout is ignored in bun 1.3.14, so the flag is
+        # the only place this can be set.
+        env:
+          LIGHTHOUSE_TENANT_ID: 01900000-0000-7000-8000-000000000001
+        run: bun run test

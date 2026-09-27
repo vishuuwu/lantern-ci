@@ -1,0 +1,32 @@
+# merge-gate — a deliberately trivial, always-green check whose ONLY purpose is to
+# be the required status check that the `staging` ruleset's "Require branches to be
+# up to date before merging" hangs off.
+#
+# Why it exists: GitHub only enforces "up to date" RELATIVE TO a required status
+# check — with zero required checks that policy is a silent no-op, and requiring the
+# full `verify` (~17 min) just to enforce up-to-date makes every merge wait on the
+# whole suite. This job reports in seconds, so the ruleset can require THIS instead
+# of `verify`: up-to-date stays enforced, merges stop waiting on CI.
+#
+# DO NOT delete this workflow or rename its job — the ruleset requires the check
+# named `up-to-date`, and if it stops reporting, either every PR hangs on a missing
+# required check or (if also removed from the ruleset) the up-to-date rule silently
+# stops enforcing. It intentionally does no validation; the real checks (verify,
+# migration-integrity) run separately and stay advisory unless separately required.
+name: merge-gate
+
+on:
+  pull_request:
+    branches: [staging, main]
+
+concurrency:
+  group: merge-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  up-to-date:
+    runs-on: ubuntu-latest
+    steps:
+      - name: No-op gate
+        run: |
+          echo "merge-gate no-op — up-to-date is enforced by the ruleset; this check is only the required peg it hangs on."
