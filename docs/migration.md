@@ -128,6 +128,18 @@ At the time of writing, doctor reported `lhos-ci-runner@1,2` active, `@3,4` fail
 
 Both fleets carry **deploy labels** (for example `lighthouse-staging` and Billy's deploy labels). Those jobs are out of scope for Lantern (ADR-010). Before retiring a fleet, confirm that its deploy jobs are served by their dedicated deploy runners, or keep one slot for them.
 
+### Retire a fleet with one command
+
+`deploy/scripts/retire-runner-fleet.sh` automates the manual steps below for any fleet named by a prefix:
+- It refuses while a runner is mid-job.
+- It backs up units, drop-ins, `/opt/NAME` and `/etc/NAME` to `/var/backups/lantern-retired/`.
+- It stops and disables the fleet's timers and services, removes its containers, networks, volumes and images (only names starting with `NAME-`) and its unit files, and prints the restore command.
+
+```bash
+sudo /usr/local/lib/lantern/deploy/scripts/retire-runner-fleet.sh --dry-run lhos-ci billy-ci   # review
+sudo /usr/local/lib/lantern/deploy/scripts/retire-runner-fleet.sh lhos-ci billy-ci
+```
+
 ### Retirement steps (per fleet; lhos-ci shown, billy-ci is identical with its own names)
 
 1. **Confirm the replacement.**
