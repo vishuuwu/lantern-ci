@@ -50,7 +50,9 @@ done
 # unit_files NAME: installed unit files that belong to the fleet.
 unit_files() {
 	local name="$1"
-	systemctl list-unit-files --no-legend --no-pager "$name-*" "$name.slice" 2>/dev/null | awk '{print $1}'
+	# list-unit-files exits 1 when any pattern matches nothing (e.g. no
+	# NAME.slice), even though it prints the units that did match.
+	{ systemctl list-unit-files --no-legend --no-pager "$name-*" "$name.slice" 2>/dev/null || true; } | awk '{print $1}'
 }
 
 # busy_containers NAME: runner containers whose log shows a job after the
