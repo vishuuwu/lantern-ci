@@ -12,14 +12,16 @@
 #   RESTARTS docker. Without live-restore, a docker restart stops every
 #   running container on this host, including production services.
 #
-#   This script therefore refuses to continue when a restart would happen,
-#   unless one of these is true:
-#     - docker live-restore is enabled (containers survive the restart);
-#       enable it first with enable-live-restore.sh (reload only, no restart);
-#     - --preseed-docker-network: write docker's CURRENT bip and address pools
-#       into daemon.json first. Nothing changes for running containers, and
-#       the sysbox installer then has no reason to restart docker;
-#     - --allow-docker-restart: you accept the outage.
+#   The sysbox package itself refuses to restart docker while ANY container
+#   exists (running or stopped), whatever live-restore says, and then fails
+#   half-configured. So when containers exist, this script always preseeds:
+#   it writes docker's CURRENT bip and default address pools into
+#   daemon.json first. Nothing changes for running containers, and the
+#   sysbox installer then only needs a SIGHUP. (--preseed-docker-network
+#   forces this even with no containers.)
+#
+#   With no containers at all, the sysbox installer restarts docker itself;
+#   that needs live-restore or --allow-docker-restart.
 #
 # Packages exist for Debian/Ubuntu (amd64, arm64) only. On other distros the
 # script explains the alternatives and exits 3; Lantern then falls back to
@@ -95,6 +97,12 @@ if jq -e 'has("bip") and has("default-address-pools")' >/dev/null <<<"$cfg"; the
 	needs_restart=0
 fi
 nrun="$(docker_read ps -q 2>/dev/null | wc -l | tr -d ' ')"
+nall="$(docker_read ps -aq 2>/dev/null | wc -l | tr -d ' ')"
+if ((needs_restart && nall > 0 && !preseed)); then
+	log_info "sysbox's own installer will not restart docker while containers exist ($nall here),"
+	log_info "so docker's current network settings are pinned in $DAEMON_JSON instead: no restart needed"
+	preseed=1
+fi
 
 if ((needs_restart && preseed)); then
 	# A daemon.json key that is also a dockerd flag stops docker from
@@ -152,7 +160,15 @@ else
 fi
 pkg_refresh
 pkg_install jq
-as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$tmp/$deb"
+# A previous attempt may have left the package unpacked but not configured
+# (its postinst refused to restart docker); finish configuring it instead.
+status="$(dpkg-query -W -f='${Status}' sysbox-ce 2>/dev/null || true)"
+if [[ "$status" == *half-configured* || "$status" == *unpacked* ]]; then
+	log_info "sysbox-ce is $status from an earlier attempt; configuring it"
+	as_root dpkg --configure sysbox-ce
+else
+	as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$tmp/$deb"
+fi
 
 if is_dry_run; then
 	exit 0
