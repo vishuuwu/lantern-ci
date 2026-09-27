@@ -41,7 +41,7 @@ On a public repository, anyone can open a PR. By default GitHub runs fork PR wor
 - `spec.forkPolicy: deny` (the default). Preflight **blocks** the repository (`ForkApprovalTooWeak` / `ForkPRsRunWithoutApproval`) if fork PRs could run on Lantern without maintainer approval. Keep fork PRs on GitHub-hosted runners: jobs triggered by forks should use `runs-on: ubuntu-latest`, and self-hosted labels only for trusted events.
 - `require-approval`: accepted only when the repository requires approval for **all** outside contributors (Settings → Actions → General → Fork pull request workflows).
 - `allow`: an explicit, documented risk acceptance. It suits private repositories where forks come only from members.
-- Fork PRs **never** get a warm cache lease, so a fork cannot poison the cache that trusted main-branch builds use.
+- Warm cache leases are per repository, not per trigger. A runner leases its cache before GitHub tells Lantern which job it will run, so a fork PR that does run here (after approval, or under `allow`) uses the same cache as main-branch builds and could poison it. This is why `deny` is the default; after running untrusted code, clear the cache with `lanternctl cache purge NAME`.
 - `pull_request_target` workflows run with the base repository's secrets and write token. Never check out and run PR code in them on any runner, Lantern included.
 
 ### 3. Secrets

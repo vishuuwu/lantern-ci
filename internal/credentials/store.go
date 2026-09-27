@@ -228,6 +228,14 @@ func Validate(c core.Credential) error {
 	return nil
 }
 
+// invalidError marks a caller mistake so the control API answers 400 with
+// the message instead of a 500. The message itself is unchanged.
+type invalidError struct{ error }
+
+func (e invalidError) Unwrap() []error { return []error{e.error, core.ErrInvalid} }
+
+func invalid(err error) error { return invalidError{err} }
+
 // Redact returns c with secret fields replaced, for display and logs.
 func Redact(c core.Credential) core.Credential {
 	if c.Token != "" {
@@ -244,7 +252,7 @@ func (s *Store) path(ref string) string { return filepath.Join(s.dir, ref+fileSu
 // Get loads and decrypts a credential. A missing ref wraps core.ErrNotFound.
 func (s *Store) Get(ref string) (core.Credential, error) {
 	if err := ValidateRef(ref); err != nil {
-		return core.Credential{}, err
+		return core.Credential{}, invalid(err)
 	}
 	data, err := os.ReadFile(s.path(ref))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -270,7 +278,7 @@ func (s *Store) Get(ref string) (core.Credential, error) {
 // Set validates, encrypts and atomically writes a credential.
 func (s *Store) Set(c core.Credential) error {
 	if err := Validate(c); err != nil {
-		return err
+		return invalid(err)
 	}
 	plain, err := json.Marshal(c)
 	if err != nil {
@@ -290,7 +298,7 @@ func (s *Store) Set(c core.Credential) error {
 // Delete removes a credential. A missing ref wraps core.ErrNotFound.
 func (s *Store) Delete(ref string) error {
 	if err := ValidateRef(ref); err != nil {
-		return err
+		return invalid(err)
 	}
 	err := os.Remove(s.path(ref))
 	if errors.Is(err, fs.ErrNotExist) {

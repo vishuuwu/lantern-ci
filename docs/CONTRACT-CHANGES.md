@@ -26,3 +26,15 @@ Additive changes to the frozen contracts (`api/v1alpha1`, `internal/config/confi
 - **Added by:** controller workstream.
 - `controller.(*Controller).Run` calls `Executor.Run` itself (adoption via `Executor.List` must happen before exits are consumed). lanternd must **not** call `Executor.Run`; it only constructs the executor and passes it in `controller.Deps`.
 - `controller.Apply` returns errors wrapping `core.ErrInvalid` around a `*v1alpha1.ValidationError`; "being deleted" clashes wrap `core.ErrConflict`; missing repositories wrap `core.ErrNotFound`.
+
+## JSON tags on core.RunnerRecord, HostFacts, BudgetSnapshot, PSI, BreakerState
+- **Added by:** integration review.
+- **Why:** these are served on `/v1/runners` and `/v1/status` and printed by `lanternctl -o json|yaml`; without tags the output used Go field names (`MemoryBudget`, `RepoName`). Tags are lowerCamel like the Repository resource. Both ends share the Go types, so the API round-trips unchanged.
+
+## Optional capability: CacheStore.SetRepoCacheLimits(repoName string, maxLeases int, maxBytes int64)
+- **Added by:** integration review.
+- **Why:** `spec.cache.maxLeases` / `spec.cache.maxBytes` were validated but never reached the cache. The controller applies them by type assertion on every reconcile (and resets them to 0 = defaults on delete); `internal/cache` implements it as a thin wrapper over `SetRepoLimits`.
+
+## config.ResolvedRunner.RuntimeWarnings ([]string)
+- **Added by:** integration review.
+- **Why:** the runtime is resolved twice at boot (config against probed docker facts, then the executor's preflight). lanternd drops the config's runtime warnings from status once the executor has resolved the runtime, so the privileged fallback is reported once. They stay in Resolve's warning list for `lanternd config check`.

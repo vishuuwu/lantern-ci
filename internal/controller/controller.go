@@ -110,6 +110,11 @@ type (
 	leaseReclaimer interface {
 		Reclaim(activeLeaseIDs []string) error
 	}
+	// repoCacheLimiter applies spec.cache.maxLeases/maxBytes; zero values
+	// restore the cache's defaults.
+	repoCacheLimiter interface {
+		SetRepoCacheLimits(repoName string, maxLeases int, maxBytes int64)
+	}
 )
 
 // Controller implements core.Control.
@@ -468,6 +473,25 @@ func (c *Controller) cacheEnabled(repo v1alpha1.Repository) bool {
 		return false
 	}
 	return repo.Spec.Cache.Enabled == nil || *repo.Spec.Cache.Enabled
+}
+
+// applyCacheLimits hands spec.cache's pool size and byte cap to the cache.
+// Validation already rejected unparseable sizes.
+func (c *Controller) applyCacheLimits(repo v1alpha1.Repository) {
+	cl, ok := c.deps.Cache.(repoCacheLimiter)
+	if !ok {
+		return
+	}
+	var maxBytes int64
+	if repo.Spec.Cache.MaxBytes != "" {
+		b, err := v1alpha1.ParseBytes(repo.Spec.Cache.MaxBytes)
+		if err != nil {
+			c.log.Warn("ignoring spec.cache.maxBytes", slog.String("repo", repo.Metadata.Name), slog.Any("err", err))
+		} else {
+			maxBytes = b
+		}
+	}
+	cl.SetRepoCacheLimits(repo.Metadata.Name, repo.Spec.Cache.MaxLeases, maxBytes)
 }
 
 func (c *Controller) alert(a core.Alert) {

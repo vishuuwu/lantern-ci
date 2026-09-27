@@ -96,6 +96,8 @@ func (c *Controller) reconcileOnce(ctx context.Context, rs *repoRuntime) error {
 		return errBlocked{reason: err.Error()}
 	}
 
+	c.applyCacheLimits(repo)
+
 	api, err := c.deps.ScaleSetFactory(repo, cred)
 	if err != nil {
 		c.setRegistered(name, v1alpha1.ConditionFalse, "ClientError", err.Error())
@@ -366,7 +368,11 @@ func (c *Controller) runPreflight(ctx context.Context, repo v1alpha1.Repository,
 		}
 		st.Findings = res.Findings
 		st.LastPreflight = &now
-		st.TokenExpiresAt = res.Token.ExpiresAt
+		// Token facts come from a successful GitHub response; when preflight
+		// could not get one (outage, 401, 404) keep the last known expiry.
+		if res.Token.Kind != "" {
+			st.TokenExpiresAt = res.Token.ExpiresAt
+		}
 		st.ObservedGeneration = gen
 		blocked = blockingCondition(*st) != nil
 		changed = blocked != wasBlocked

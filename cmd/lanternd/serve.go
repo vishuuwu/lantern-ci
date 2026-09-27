@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -141,7 +142,7 @@ func serve(ctx context.Context, configPath string) error {
 		return err
 	}
 
-	settings := controller.SettingsFromConfig(cfg, res.facts, append(res.warnings, exec.Warnings()...), version)
+	settings := controller.SettingsFromConfig(cfg, res.facts, statusWarnings(res.warnings, cfg.Runner.RuntimeWarnings, exec.Warnings(), exec.ResolvedRuntime()), version)
 	settings.Runtime = exec.ResolvedRuntime()
 	ctrl, err := controller.New(controller.Deps{
 		Store:           st,
@@ -206,6 +207,18 @@ func serve(ctx context.Context, configPath string) error {
 	cancel()
 	wg.Wait()
 	return runErr
+}
+
+// statusWarnings merges config and executor warnings for status. Once the
+// executor has resolved the runtime against live docker it reports the
+// runtime itself (e.g. the privileged fallback), so the config's guess about
+// the same fact is dropped instead of being shown twice.
+func statusWarnings(configWarnings, configRuntimeWarnings, execWarnings []string, execRuntime string) []string {
+	out := slices.Clone(configWarnings)
+	if execRuntime != "" {
+		out = slices.DeleteFunc(out, func(w string) bool { return slices.Contains(configRuntimeWarnings, w) })
+	}
+	return append(out, execWarnings...)
 }
 
 // applyReposDir applies Repository manifests found in dir at boot, so a host

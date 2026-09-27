@@ -150,9 +150,11 @@ func (c *Controller) maybeGC(ctx context.Context, snap core.BudgetSnapshot, now 
 	c.gcBusy, c.lastGC = true, now
 	c.mu.Unlock()
 
+	// CacheStore.GC takes the number of bytes to free, not the free space
+	// to reach: ask only for the gap between free now and free at target.
 	total := float64(snap.DiskFreeBytes) / (1 - snap.DiskUsedPct/100)
 	targetUsed := (c.set.EvictAtPercent - 5) / 100
-	targetFree := int64(total * (1 - targetUsed))
+	targetFree := max(int64(total*(1-targetUsed))-snap.DiskFreeBytes, 0)
 	c.goTracked(func() {
 		defer func() {
 			c.mu.Lock()

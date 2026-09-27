@@ -103,36 +103,38 @@ type Decision struct {
 
 // BudgetSnapshot is exported on /v1/status and metrics.
 type BudgetSnapshot struct {
-	MemoryBudget   int64
-	MemoryReserved int64
-	Runners        int
-	MaxRunners     int
-	DiskUsedPct    float64
-	DiskFreeBytes  int64
-	InodesFreePct  float64
-	PSI            PSI
-	LastDenial     string
-	LastDenialAt   time.Time
-	PerRepo        map[string]int // runners per repo
+	MemoryBudget   int64          `json:"memoryBudget"`
+	MemoryReserved int64          `json:"memoryReserved"`
+	Runners        int            `json:"runners"`
+	MaxRunners     int            `json:"maxRunners"`
+	DiskUsedPct    float64        `json:"diskUsedPct"`
+	DiskFreeBytes  int64          `json:"diskFreeBytes"`
+	InodesFreePct  float64        `json:"inodesFreePct"`
+	PSI            PSI            `json:"psi"`
+	LastDenial     string         `json:"lastDenial,omitempty"`
+	LastDenialAt   time.Time      `json:"lastDenialAt"`
+	PerRepo        map[string]int `json:"perRepo,omitempty"` // runners per repo
 }
 
 // PSI is /proc/pressure avg10 "some" percentages.
 type PSI struct {
-	CPU, Memory, IO float64
+	CPU    float64 `json:"cpu"`
+	Memory float64 `json:"memory"`
+	IO     float64 `json:"io"`
 }
 
 // HostFacts are discovered once at startup (and refreshed).
 type HostFacts struct {
-	NumCPU          int
-	MemTotal        int64
-	OtherMemoryMin  int64 // sum of MemoryMin of non-lantern slices
-	CgroupV2        bool
-	SystemdCgroup   bool // docker uses systemd cgroup driver
-	DockerRuntimes  []string
-	DataDirFS       string // filesystem type
-	XFSProjectQuota bool
-	KernelVersion   string
-	DataDirBytes    int64 // total size of the filesystem holding DataDir (0 = unknown)
+	NumCPU          int      `json:"numCPU"`
+	MemTotal        int64    `json:"memTotal"`
+	OtherMemoryMin  int64    `json:"otherMemoryMin"` // sum of MemoryMin of non-lantern slices
+	CgroupV2        bool     `json:"cgroupV2"`
+	SystemdCgroup   bool     `json:"systemdCgroup"` // docker uses systemd cgroup driver
+	DockerRuntimes  []string `json:"dockerRuntimes"`
+	DataDirFS       string   `json:"dataDirFS"` // filesystem type
+	XFSProjectQuota bool     `json:"xfsProjectQuota"`
+	KernelVersion   string   `json:"kernelVersion"`
+	DataDirBytes    int64    `json:"dataDirBytes"` // total size of the filesystem holding DataDir (0 = unknown)
 }
 
 // ---------- Interfaces ----------
@@ -166,11 +168,11 @@ type Breaker interface {
 }
 
 type BreakerState struct {
-	Open        bool
-	Failures    int
-	LastReason  string
-	RetryAt     time.Time
-	OpenedCount int
+	Open        bool      `json:"open"`
+	Failures    int       `json:"failures"`
+	LastReason  string    `json:"lastReason,omitempty"`
+	RetryAt     time.Time `json:"retryAt"`
+	OpenedCount int       `json:"openedCount"`
 }
 
 // Executor manages runner containers.
@@ -318,21 +320,21 @@ var ErrConflict = errors.New("conflict")
 var ErrInvalid = errors.New("invalid")
 
 type RunnerRecord struct {
-	ID          string
-	RepoName    string
-	ContainerID string
-	LeaseID     string
-	TicketMem   int64
-	State       string // starting|idle|busy|done|failed
-	JobID       string
-	JobName     string
-	WorkflowRef string
-	CreatedAt   time.Time
-	StartedAt   *time.Time
-	FinishedAt  *time.Time
-	ExitCode    *int
-	Infra       bool
-	Reason      string
+	ID          string     `json:"id"`
+	RepoName    string     `json:"repoName"`
+	ContainerID string     `json:"containerID,omitempty"`
+	LeaseID     string     `json:"leaseID,omitempty"`
+	TicketMem   int64      `json:"ticketMem"`
+	State       string     `json:"state"` // starting|idle|busy|done|failed
+	JobID       string     `json:"jobID,omitempty"`
+	JobName     string     `json:"jobName,omitempty"`
+	WorkflowRef string     `json:"workflowRef,omitempty"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	StartedAt   *time.Time `json:"startedAt,omitempty"`
+	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+	ExitCode    *int       `json:"exitCode,omitempty"`
+	Infra       bool       `json:"infra"`
+	Reason      string     `json:"reason,omitempty"`
 }
 
 type EventType string

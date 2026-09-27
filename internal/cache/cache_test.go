@@ -673,3 +673,21 @@ func TestDiskUsageCountsHardLinksOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, one, two)
 }
+
+func TestSetRepoCacheLimitsCapsThePool(t *testing.T) {
+	s, err := New(Options{Dir: t.TempDir(), Enabled: true, MaxLeasesPerRepo: 4}, nil, nil, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	s.SetRepoCacheLimits("app", 1, 0)
+	l, err := s.Acquire(context.Background(), "app")
+	require.NoError(t, err)
+	require.NotNil(t, l)
+	l2, err := s.Acquire(context.Background(), "app")
+	require.NoError(t, err)
+	require.Nil(t, l2, "spec.cache.maxLeases=1 allows one lease")
+
+	s.SetRepoCacheLimits("app", 0, 0) // back to the default of 4
+	l2, err = s.Acquire(context.Background(), "app")
+	require.NoError(t, err)
+	require.NotNil(t, l2)
+}

@@ -54,7 +54,7 @@ The old runners and Lantern can register **the same labels**. GitHub gives each 
    Start the old runners again. They pick up jobs immediately. To take Lantern out entirely:
 
    ```bash
-   lanternctl apply   # with suspend: true
+   lanternctl apply -f repo.yaml   # after setting spec.suspend: true
    # or
    lanternctl delete repo NAME
    ```

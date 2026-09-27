@@ -169,6 +169,12 @@ func (s *Store) SetRepoLimits(repoName string, l RepoLimits) {
 	s.limits[repoName] = l
 }
 
+// SetRepoCacheLimits is SetRepoLimits with plain values, so the controller
+// can apply spec.cache.maxLeases/maxBytes without importing this package.
+func (s *Store) SetRepoCacheLimits(repoName string, maxLeases int, maxBytes int64) {
+	s.SetRepoLimits(repoName, RepoLimits{MaxLeases: maxLeases, MaxBytes: maxBytes})
+}
+
 // load rebuilds the index from disk and schedules the trash for deletion.
 // Directories without valid metadata (half-created or half-deleted leases)
 // are moved to the trash.

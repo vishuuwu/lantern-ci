@@ -190,10 +190,14 @@ func TestValidate(t *testing.T) {
 
 func TestSetRejectsInvalidAndGetRejectsBadRef(t *testing.T) {
 	s, _, _ := newStore(t)
-	require.Error(t, s.Set(core.Credential{Ref: "a", Type: "pat"}))
-	_, err := s.Get("../../etc/passwd")
-	require.Error(t, err)
-	require.Error(t, s.Delete("UPPER"))
+	// Caller mistakes wrap core.ErrInvalid so the API maps them to 400, not 500.
+	err := s.Set(core.Credential{Ref: "a", Type: "pat"})
+	require.ErrorIs(t, err, core.ErrInvalid)
+	require.ErrorIs(t, s.Set(core.Credential{Ref: "a", Type: "app", AppClientID: "Iv1", InstallationID: 1, PrivateKeyPEM: "not a key"}), core.ErrInvalid)
+	_, err = s.Get("../../etc/passwd")
+	require.ErrorIs(t, err, core.ErrInvalid)
+	require.ErrorIs(t, s.Delete("UPPER"), core.ErrInvalid)
+	require.NotErrorIs(t, s.Delete("missing"), core.ErrInvalid)
 }
 
 func TestListIgnoresForeignFiles(t *testing.T) {

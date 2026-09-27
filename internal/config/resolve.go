@@ -138,6 +138,10 @@ type ResolvedRunner struct {
 	IdleTimeout    time.Duration
 	StopGrace      time.Duration
 	ExtraEnv       map[string]string
+	// RuntimeWarnings are the entries of Resolve's warnings about the
+	// runtime choice. lanternd drops them once the executor has resolved the
+	// runtime against live docker and reports it itself.
+	RuntimeWarnings []string
 }
 
 type ResolvedCache struct {
@@ -394,6 +398,7 @@ func (r *resolver) runner() ResolvedRunner {
 		StopGrace:      orDur(c.StopGrace, 30*time.Second),
 		ExtraEnv:       nilIfEmpty(maps.Clone(c.ExtraEnv)),
 	}
+	before := len(r.warnings)
 	hasSysbox := slices.Contains(r.facts.DockerRuntimes, SysboxRuntime)
 	switch c.Runtime {
 	case "", "auto":
@@ -416,6 +421,9 @@ func (r *resolver) runner() ResolvedRunner {
 		r.warn("runner.runtime is privileged: job containers run with --privileged")
 	default:
 		out.Runtime = RuntimeNone
+	}
+	if len(r.warnings) > before {
+		out.RuntimeWarnings = slices.Clone(r.warnings[before:])
 	}
 	return out
 }

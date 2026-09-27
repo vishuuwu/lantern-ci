@@ -559,6 +559,8 @@ type fakeCache struct {
 	purged       []string
 	reclaimed    []string
 	reclaimCalls int
+	gcTargets    []int64
+	limits       map[string][2]int64
 }
 
 func newFakeCache() *fakeCache {
@@ -587,8 +589,30 @@ func (c *fakeCache) Purge(_ context.Context, repo string) error {
 	return nil
 }
 
-func (c *fakeCache) GC(context.Context, int64) (int64, error) { return 0, nil }
-func (c *fakeCache) Usage() map[string]int64                  { return map[string]int64{} }
+func (c *fakeCache) GC(_ context.Context, target int64) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gcTargets = append(c.gcTargets, target)
+	return 0, nil
+}
+
+func (c *fakeCache) Usage() map[string]int64 { return map[string]int64{} }
+
+func (c *fakeCache) SetRepoCacheLimits(repo string, maxLeases int, maxBytes int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.limits == nil {
+		c.limits = map[string][2]int64{}
+	}
+	c.limits[repo] = [2]int64{int64(maxLeases), maxBytes}
+}
+
+func (c *fakeCache) limitsOf(repo string) ([2]int64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l, ok := c.limits[repo]
+	return l, ok
+}
 
 func (c *fakeCache) Reclaim(ids []string) error {
 	c.mu.Lock()
@@ -638,6 +662,9 @@ type fakePreflighter struct {
 	runs    int
 	failing string // condition type to report False, "" for none
 	expires *time.Time
+	// unreachable reports CredentialValid Unknown with no token facts, as
+	// preflight does when GitHub cannot be reached.
+	unreachable bool
 }
 
 func (p *fakePreflighter) Run(_ context.Context, _ v1alpha1.Repository, _ core.Credential) core.PreflightResult {
@@ -650,8 +677,15 @@ func (p *fakePreflighter) Run(_ context.Context, _ v1alpha1.Repository, _ core.C
 		if t == p.failing {
 			c = cond(t, v1alpha1.ConditionFalse, "Broken", "fix it")
 		}
+		if p.unreachable {
+			c = cond(t, v1alpha1.ConditionUnknown, "ProbeFailed", "GitHub unreachable")
+		}
 		res.Conditions = append(res.Conditions, c)
 	}
+	if p.unreachable {
+		return res
+	}
+	res.Token.Kind = "fine-grained-pat"
 	res.Token.ExpiresAt = p.expires
 	res.Repo.DefaultBranch = "main"
 	return res

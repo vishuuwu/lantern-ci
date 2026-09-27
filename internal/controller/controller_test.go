@@ -5,6 +5,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -463,6 +464,16 @@ func TestTokenExpiryAlerts(t *testing.T) {
 	h.eventually(func() bool { return slices.Contains(h.alerts.keys(), "token-expiry/tok") }, "expiry alert")
 	r, _ := h.ctl.Get(bg, "app")
 	require.Equal(t, exp, *r.Status.TokenExpiresAt)
+
+	// A preflight that could not read the token (GitHub unreachable) must not
+	// erase the known expiry from status.
+	h.pre.mu.Lock()
+	h.pre.unreachable = true
+	h.pre.mu.Unlock()
+	r, err := h.ctl.Preflight(bg, "app")
+	require.NoError(t, err)
+	require.NotNil(t, r.Status.TokenExpiresAt)
+	require.Equal(t, exp, *r.Status.TokenExpiresAt)
 }
 
 func TestShutdownLeavesJobContainersRunning(t *testing.T) {
@@ -573,6 +584,9 @@ func TestBackoffGrowsAndCaps(t *testing.T) {
 func TestStatusReportsBreakersAndWarnings(t *testing.T) {
 	h := newHarness(t)
 	h.ctl.set.Runtime = "privileged"
+	// The executor reports the privileged fallback through Settings.Warnings;
+	// Status must not add a second copy of the same fact.
+	h.ctl.set.Warnings = []string{"runners use privileged Docker-in-Docker; install sysbox for unprivileged isolation"}
 	h.apply(testRepo("app"))
 	for range 3 {
 		h.brk.RecordFailure("app", "dockerd failed")
@@ -581,6 +595,13 @@ func TestStatusReportsBreakersAndWarnings(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, st.Breakers["app"].Open)
 	require.Len(t, st.Warnings, 2)
+	privileged := 0
+	for _, w := range st.Warnings {
+		if strings.Contains(strings.ToLower(w), "privileged") {
+			privileged++
+		}
+	}
+	require.Equal(t, 1, privileged, "privileged runtime reported more than once: %q", st.Warnings)
 }
 
 func TestSettingsFromConfig(t *testing.T) {
@@ -594,4 +615,38 @@ func TestSettingsFromConfig(t *testing.T) {
 
 	_, err = New(Deps{}, s)
 	require.ErrorContains(t, err, "missing dependencies")
+}
+
+// CacheStore.GC frees the given number of bytes, so the controller must pass
+// the gap to its target, not the free space it wants to end up with.
+func TestCacheGCAsksOnlyForTheGapToTarget(t *testing.T) {
+	h := newHarness(t)
+	h.ctl.set.EvictAtPercent = 70
+	const gib = int64(1) << 30
+	// 100 GiB volume, 72% used: 28 GiB free; the target (65% used) is 35 GiB
+	// free, so 7 GiB must go.
+	h.ctl.maybeGC(bg, core.BudgetSnapshot{DiskUsedPct: 72, DiskFreeBytes: 28 * gib}, h.clk.Now())
+	h.ctl.wg.Wait()
+	h.cache.mu.Lock()
+	defer h.cache.mu.Unlock()
+	require.Len(t, h.cache.gcTargets, 1)
+	require.InDelta(t, 7*gib, h.cache.gcTargets[0], float64(gib)/100)
+}
+
+// spec.cache.maxLeases/maxBytes reach the cache (they were once validated
+// and then silently ignored), and are reset when the repository goes away.
+func TestSpecCacheLimitsReachTheCache(t *testing.T) {
+	h := newHarness(t)
+	r := testRepo("app")
+	r.Spec.Cache = v1alpha1.CacheSpec{MaxLeases: 2, MaxBytes: "10Gi"}
+	h.apply(r)
+	h.start()
+	h.eventually(func() bool {
+		l, ok := h.cache.limitsOf("app")
+		return ok && l == [2]int64{2, 10 << 30}
+	}, "spec.cache limits applied")
+
+	require.NoError(t, h.ctl.Delete(bg, "app"))
+	l, _ := h.cache.limitsOf("app")
+	require.Equal(t, [2]int64{0, 0}, l)
 }

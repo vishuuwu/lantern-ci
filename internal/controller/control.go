@@ -130,6 +130,9 @@ func (c *Controller) Delete(ctx context.Context, name string) error {
 		if err := c.deps.Cache.Purge(work, name); err != nil {
 			warnings = append(warnings, fmt.Errorf("purging cache: %w", err))
 		}
+		if cl, ok := c.deps.Cache.(repoCacheLimiter); ok {
+			cl.SetRepoCacheLimits(name, 0, 0) // a re-created repository starts from the defaults
+		}
 	}
 	for _, w := range warnings {
 		c.event(name, core.EventWarning, "DeleteCleanupFailed", "%v", w)
@@ -435,9 +438,6 @@ func (c *Controller) Status(ctx context.Context) (core.SystemStatus, error) {
 	}
 	if c.deps.Cache != nil {
 		st.Cache = c.deps.Cache.Usage()
-	}
-	if c.set.Runtime == "privileged" {
-		st.Warnings = append(st.Warnings, "runner runtime is privileged docker-in-docker; install sysbox for isolation")
 	}
 	return st, nil
 }

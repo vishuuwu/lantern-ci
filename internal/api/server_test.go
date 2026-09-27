@@ -540,3 +540,38 @@ func TestMetricsHandler(t *testing.T) {
 	code, _ = get("/v1/repositories")
 	require.Equal(t, http.StatusNotFound, code, "control routes must not be exposed on the metrics listener")
 }
+
+// Status and runner bodies are a public JSON contract (`lanternctl -o json`,
+// scripts): keys are lowerCamel like the Repository resource, never Go field
+// names, and they round-trip through the client unchanged.
+func TestStatusAndRunnersUseLowerCamelJSON(t *testing.T) {
+	fake := newFake()
+	h := startServer(t, fake)
+	ctx := context.Background()
+	_, err := h.client.Apply(ctx, testRepo("a"))
+	require.NoError(t, err)
+	code := 0
+	fake.runners = []core.RunnerRecord{{ID: "lnt-a-1", RepoName: "a", State: "done", TicketMem: 1 << 30, ExitCode: &code}}
+
+	_, _, body := h.do(t, http.MethodGet, "/v1/status", "")
+	var st map[string]any
+	require.NoError(t, json.Unmarshal([]byte(body), &st))
+	budget, ok := st["budget"].(map[string]any)
+	require.True(t, ok, body)
+	require.Contains(t, budget, "memoryBudget")
+	require.NotContains(t, budget, "MemoryBudget")
+	require.Contains(t, budget["psi"], "memory")
+	require.Contains(t, st["host"], "numCPU")
+
+	_, _, body = h.do(t, http.MethodGet, "/v1/runners", "")
+	require.Contains(t, body, `"repoName":"a"`)
+	require.Contains(t, body, `"exitCode":0`)
+	require.NotContains(t, body, `"RepoName"`)
+
+	got, err := h.client.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(10<<30), got.Budget.MemoryBudget)
+	rs, err := h.client.Runners(ctx, "a")
+	require.NoError(t, err)
+	require.Equal(t, fake.runners, rs)
+}
