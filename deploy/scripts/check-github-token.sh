@@ -31,7 +31,7 @@ gh() {
 		-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
 		-H "X-GitHub-Api-Version: 2022-11-28" "$API$2"
 }
-hdr() { grep -i "^$1:" "$hdrs" | head -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ //'; }
+hdr() { grep -i "^$1:" "$hdrs" | head -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ //' || true; }
 
 case "$TOKEN" in
 github_pat_*) kind="fine-grained personal access token" ;;
