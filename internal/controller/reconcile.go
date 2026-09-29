@@ -112,9 +112,16 @@ func (c *Controller) reconcileOnce(ctx context.Context, rs *repoRuntime) error {
 		return err
 	}
 
+	cap := c.repoCap(repo)
+	warmMin, warmTTL := c.warmPoolFor(repo, cap)
+
 	c.mu.Lock()
 	rs.api = api
-	rs.desired = 0 // the new session reports the current assignment immediately
+	// The new session reports the current assignment immediately (the
+	// listener calls HandleDesiredRunnerCount with its initial statistics
+	// as soon as the session opens), which also applies warmMin.
+	rs.assigned, rs.desired = 0, 0
+	rs.warmMin, rs.warmTTL = warmMin, warmTTL
 	c.mu.Unlock()
 
 	c.goTracked(func() { c.cleanupStaleRunners(ctx, repo, cred) })
@@ -122,8 +129,9 @@ func (c *Controller) reconcileOnce(ctx context.Context, rs *repoRuntime) error {
 	pumpCtx, stopPump := context.WithCancel(ctx)
 	pumpDone := make(chan struct{})
 	pc := pumpConfig{
-		repo: repo, api: api, scaleSetID: ssID, profile: profile, cap: c.repoCap(repo),
+		repo: repo, api: api, scaleSetID: ssID, profile: profile, cap: cap,
 		image: repo.Spec.Image, env: mergeEnv(c.set.ExtraEnv, repo.Spec.Env), cache: c.cacheEnabled(repo),
+		warmTTL: warmTTL,
 	}
 	if pc.image == "" {
 		pc.image = c.set.DefaultImage

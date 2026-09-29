@@ -128,6 +128,9 @@ func (c Config) Validate() error {
 	intRange("resources.oomScoreAdj", r.OOMScoreAdj, -1000, 1000)
 	size("resources.memoryBudget", r.MemoryBudget)
 	size("resources.memoryMax", r.MemoryMax)
+	size("resources.memorySafetyMargin", r.MemorySafetyMargin)
+	size("resources.memoryMaxCeiling", r.MemoryMaxCeiling)
+	nonNeg("resources.memoryCeilingInterval", r.MemoryCeilingInterval)
 	for _, f := range []struct {
 		name string
 		v    float64
@@ -203,6 +206,9 @@ func (c Config) Validate() error {
 
 	if c.Defaults.MaxConcurrentJobs < 0 {
 		fail("defaults.maxConcurrentJobs: must not be negative")
+	}
+	if c.Defaults.WarmPoolMax < 0 {
+		fail("defaults.warmPoolMax: must not be negative")
 	}
 	nonNeg("defaults.preflightInterval", c.Defaults.PreflightInterval)
 	for _, l := range c.Defaults.Labels {

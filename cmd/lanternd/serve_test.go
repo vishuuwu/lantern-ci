@@ -31,7 +31,7 @@ func TestComponentMetricsShareOneRegistry(t *testing.T) {
 	require.NoError(t, err)
 	reg := prometheus.NewPedanticRegistry()
 
-	_, err = admission.New(admission.LimitsFrom(cfg), fakeProbe{}, admission.Options{Registerer: reg}, nil)
+	_, err = admission.New(admission.LimitsFrom(cfg), fakeProbe{}, nil, admission.Options{Registerer: reg}, nil)
 	require.NoError(t, err)
 	_, err = breaker.New(cfg.Breaker, breaker.Options{Registerer: reg}, nil)
 	require.NoError(t, err)

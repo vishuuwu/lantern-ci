@@ -42,12 +42,17 @@ func (c *Controller) maintain(ctx context.Context) {
 			continue
 		}
 		counts := map[string]int{stateStarting: 0, stateIdle: 0, stateBusy: 0}
+		warmIdle := 0
 		for _, r := range rs.runners {
 			counts[r.state]++
+			if r.warm && r.state == stateIdle && !r.completed {
+				warmIdle++
+			}
 		}
 		for st, n := range counts {
 			c.m.Runners.WithLabelValues(name, st).Set(float64(n))
 		}
+		c.m.WarmPoolSize.WithLabelValues(name).Set(float64(warmIdle))
 		healthy := findCondition(rs.status.Conditions, v1alpha1.CondHealthy)
 		if bs.Open && (healthy == nil || healthy.Status != v1alpha1.ConditionFalse) {
 			// Breaker state can outlive us (persisted by the breaker) or be

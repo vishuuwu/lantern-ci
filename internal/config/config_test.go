@@ -107,6 +107,11 @@ func TestValidateReportsAllProblems(t *testing.T) {
 	require.ErrorContains(t, err, "runner.runtime")
 }
 
+func TestValidateRejectsNegativeWarmPoolMax(t *testing.T) {
+	err := Config{Defaults: RepoDefaults{WarmPoolMax: -1}}.Validate()
+	require.ErrorContains(t, err, "defaults.warmPoolMax")
+}
+
 func TestResolveDefaults(t *testing.T) {
 	r, warnings, err := Resolve(Config{}, hostFacts())
 	require.NoError(t, err)
@@ -145,7 +150,7 @@ func TestResolveDefaults(t *testing.T) {
 	require.Equal(t, ResolvedCache{Enabled: true, MaxLeasesPerRepo: 4, MaxBytesPerRepo: 40 << 30, MaxTotalBytes: 100 << 30, TTL: 168 * time.Hour, GCInterval: 10 * time.Minute}, r.Cache)
 	require.Equal(t, ResolvedBreaker{Threshold: 3, Backoff: []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour}}, r.Breaker)
 	require.Equal(t, 30*time.Minute, r.Alerts.MinInterval)
-	require.Equal(t, ResolvedRepoDefaults{Labels: []string{"self-hosted", "lantern"}, MaxConcurrentJobs: 8, Profile: "default", PreflightInterval: 6 * time.Hour}, r.Defaults)
+	require.Equal(t, ResolvedRepoDefaults{Labels: []string{"self-hosted", "lantern"}, MaxConcurrentJobs: 8, Profile: "default", PreflightInterval: 6 * time.Hour, WarmPoolMax: 3}, r.Defaults)
 
 	require.Equal(t, core.Profile{Name: "light", MemoryReserve: 1 << 30, MemoryLimit: res.MemoryMax, CPULimit: 2, DiskQuota: 15 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["light"])
 	require.Equal(t, core.Profile{Name: "default", MemoryReserve: 2 << 30, MemoryLimit: res.MemoryMax, CPULimit: 4, DiskQuota: 25 << 30, PidsLimit: 8192, Timeout: 6 * time.Hour}, r.Profiles["default"])

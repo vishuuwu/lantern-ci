@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"sync"
@@ -23,6 +24,9 @@ import (
 )
 
 // Limits are the admission thresholds, normally taken from config.Resolved.
+// MemoryBudget is the FLOOR: CI is always entitled to at least this much.
+// Above it, TryAcquire uses the live elastic ceiling (see elastic.go), which
+// never exceeds MemoryMaxCeiling and never drops below MemoryBudget.
 type Limits struct {
 	MemoryBudget int64
 	MaxRunners   int
@@ -35,20 +39,34 @@ type Limits struct {
 	MaxMemoryPressure float64
 	MaxIOPressure     float64
 	MaxCPUPressure    float64
+	// MemorySafetyMargin is kept free on the host before the elastic
+	// ceiling grows further. <= 0 uses the package default (2Gi is applied
+	// by config.Resolve; a zero here from a hand-built Limits just means
+	// no margin).
+	MemorySafetyMargin int64
+	// MemoryMaxCeiling absolute-caps the elastic ceiling. <= MemoryBudget
+	// disables growth: the ceiling stays pinned to the floor.
+	MemoryMaxCeiling int64
+	// MemoryCeilingInterval is how often the ceiling is recomputed and,
+	// if it moved enough, written live. <= 0 uses defaultElasticInterval.
+	MemoryCeilingInterval time.Duration
 }
 
 // LimitsFrom extracts admission limits from a resolved configuration.
 func LimitsFrom(r config.Resolved) Limits {
 	return Limits{
-		MemoryBudget:         r.Resources.MemoryBudget,
-		MaxRunners:           r.Resources.MaxRunners,
-		DataDir:              r.DataDir,
-		DiskStopPercent:      float64(r.Disk.StopAtPercent),
-		DiskMinFree:          r.Disk.MinFree,
-		MinFreeInodesPercent: float64(r.Disk.MinFreeInodesPercent),
-		MaxMemoryPressure:    r.Resources.MaxMemoryPressure,
-		MaxIOPressure:        r.Resources.MaxIOPressure,
-		MaxCPUPressure:       r.Resources.MaxCPUPressure,
+		MemoryBudget:          r.Resources.MemoryBudget,
+		MaxRunners:            r.Resources.MaxRunners,
+		DataDir:               r.DataDir,
+		DiskStopPercent:       float64(r.Disk.StopAtPercent),
+		DiskMinFree:           r.Disk.MinFree,
+		MinFreeInodesPercent:  float64(r.Disk.MinFreeInodesPercent),
+		MaxMemoryPressure:     r.Resources.MaxMemoryPressure,
+		MaxIOPressure:         r.Resources.MaxIOPressure,
+		MaxCPUPressure:        r.Resources.MaxCPUPressure,
+		MemorySafetyMargin:    r.Resources.MemorySafetyMargin,
+		MemoryMaxCeiling:      r.Resources.MemoryMaxCeiling,
+		MemoryCeilingInterval: r.Resources.MemoryCeilingInterval,
 	}
 }
 
@@ -67,12 +85,14 @@ type Options struct {
 
 // Admitter implements core.Admitter. It is safe for concurrent use.
 type Admitter struct {
-	limits Limits
-	probe  core.HostProbe
-	now    func() time.Time
-	log    *slog.Logger
-	opts   Options
-	m      metrics
+	limits  Limits
+	probe   core.HostProbe
+	limiter SliceLimiter
+	elastic elasticParams
+	now     func() time.Time
+	log     *slog.Logger
+	opts    Options
+	m       metrics
 
 	changed chan struct{}
 
@@ -83,6 +103,13 @@ type Admitter struct {
 	psiFailed  bool
 	diskFailed bool
 	memFailed  bool
+
+	// ceilingMu guards the live elastic ceiling, updated by tickElastic and
+	// read by every TryAcquire/Snapshot. Kept separate from mu (ticket
+	// state) so a slow cgroup write never blocks admission decisions.
+	ceilingMu sync.RWMutex
+	ceiling   int64
+	degraded  bool // a non-transient limiter failure; ceiling pinned to floor
 
 	mu           sync.Mutex
 	tickets      map[string]core.Ticket
@@ -123,8 +150,12 @@ type SliceMemoryProber interface {
 
 var errNoSliceProbe = errors.New("host probe cannot read slice memory")
 
-// New builds an Admitter over probe.
-func New(limits Limits, probe core.HostProbe, opts Options, logger *slog.Logger) (*Admitter, error) {
+// New builds an Admitter over probe. limiter applies the elastic ceiling
+// live to the CI slice's cgroup; nil keeps the ceiling pinned to the floor
+// (today's static behavior), which is also what happens automatically if
+// limiter's writes ever fail for a reason other than the slice not existing
+// yet (see tickElastic).
+func New(limits Limits, probe core.HostProbe, limiter SliceLimiter, opts Options, logger *slog.Logger) (*Admitter, error) {
 	if limits.MemoryBudget <= 0 {
 		return nil, fmt.Errorf("admission: memory budget must be positive, got %d", limits.MemoryBudget)
 	}
@@ -146,6 +177,9 @@ func New(limits Limits, probe core.HostProbe, opts Options, logger *slog.Logger)
 	a := &Admitter{
 		limits:     limits,
 		probe:      probe,
+		limiter:    limiter,
+		elastic:    newElasticParams(limits),
+		ceiling:    limits.MemoryBudget,
 		now:        opts.Now,
 		log:        logger,
 		opts:       opts,
@@ -161,7 +195,8 @@ func New(limits Limits, probe core.HostProbe, opts Options, logger *slog.Logger)
 			return nil, fmt.Errorf("admission: register metrics: %w", err)
 		}
 	}
-	a.m.budget.Set(float64(limits.MemoryBudget))
+	a.m.floor.Set(float64(limits.MemoryBudget))
+	a.m.ceiling.Set(float64(limits.MemoryBudget))
 	return a, nil
 }
 
@@ -173,13 +208,14 @@ func (a *Admitter) TryAcquire(repoName string, p core.Profile, repoCap int) (cor
 	disk := a.readDisk()
 	psi := a.readPSI()
 	mem := a.readMemUse()
+	budget := a.liveBudget()
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
 	a.pruneWaitingLocked(now)
 
-	if code, reason := a.checkLocked(repoName, p, repoCap, disk, psi, mem); code != "" {
+	if code, reason := a.checkLocked(repoName, p, repoCap, disk, psi, mem, budget); code != "" {
 		a.m.denials.WithLabelValues(code).Inc()
 		a.lastDenial, a.lastDenialAt = reason, now
 		// A repo at its own cap isn't competing for shared capacity.
@@ -212,7 +248,7 @@ const (
 	reasonCPUPressure    = "cpu_pressure"
 )
 
-func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk diskReading, psi psiReading, mem memReading) (code, reason string) {
+func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk diskReading, psi psiReading, mem memReading, budget int64) (code, reason string) {
 	l := a.limits
 	if len(a.tickets) >= l.MaxRunners {
 		return reasonMaxRunners, fmt.Sprintf("max runners %d reached", l.MaxRunners)
@@ -221,20 +257,20 @@ func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk di
 		return reasonRepoCap, fmt.Sprintf("repo cap %d reached", repoCap)
 	}
 	if others := a.othersWaitingLocked(repo); others > 0 {
-		share := l.MemoryBudget / int64(a.contendersLocked(repo))
+		share := budget / int64(a.contendersLocked(repo))
 		if held := a.repoMemory[repo]; held >= share {
 			return reasonFairShare, fmt.Sprintf("fair share: repo holds %s (share %s) while %d other repo(s) wait",
 				config.FormatBytes(held), config.FormatBytes(share), others)
 		}
 	}
-	if a.reserved+p.MemoryReserve > l.MemoryBudget {
+	if a.reserved+p.MemoryReserve > budget {
 		return reasonMemoryBudget, fmt.Sprintf("memory budget: %s reserved + %s > %s",
-			config.FormatBytes(a.reserved), config.FormatBytes(p.MemoryReserve), config.FormatBytes(l.MemoryBudget))
+			config.FormatBytes(a.reserved), config.FormatBytes(p.MemoryReserve), config.FormatBytes(budget))
 	}
 	// Jobs burst past their reservations; without a reading, skip like PSI.
-	if mem.err == nil && mem.used+p.MemoryReserve > l.MemoryBudget {
+	if mem.err == nil && mem.used+p.MemoryReserve > budget {
 		return reasonMemoryInUse, fmt.Sprintf("memory in use: %s used + %s > %s",
-			config.FormatBytes(mem.used), config.FormatBytes(p.MemoryReserve), config.FormatBytes(l.MemoryBudget))
+			config.FormatBytes(mem.used), config.FormatBytes(p.MemoryReserve), config.FormatBytes(budget))
 	}
 	if disk.err != nil {
 		// Fail closed: without disk facts a new job could fill the volume.
@@ -360,15 +396,22 @@ func (a *Admitter) notify() {
 }
 
 // Run refreshes host readings and, while any repo is waiting, fires Changed
-// every WakeInterval so waiters re-check after disk or pressure recovers.
-// It returns when ctx is done.
+// every WakeInterval so waiters re-check after disk or pressure recovers. It
+// also recomputes the elastic memory ceiling every MemoryCeilingInterval and,
+// when it moved enough, writes it live to the slice's cgroup. It returns when
+// ctx is done.
 func (a *Admitter) Run(ctx context.Context) error {
 	tick := time.NewTicker(a.opts.WakeInterval)
 	defer tick.Stop()
+	elasticTick := time.NewTicker(a.elastic.interval)
+	defer elasticTick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-elasticTick.C:
+			a.tickElastic()
+			continue
 		case <-tick.C:
 		}
 		a.readDisk()
@@ -384,26 +427,92 @@ func (a *Admitter) Run(ctx context.Context) error {
 	}
 }
 
+// liveBudget is the ceiling TryAcquire admits against right now: the floor,
+// or higher when the elastic ceiling has grown.
+func (a *Admitter) liveBudget() int64 {
+	a.ceilingMu.RLock()
+	defer a.ceilingMu.RUnlock()
+	return a.ceiling
+}
+
+// tickElastic recomputes the elastic ceiling from live free memory and, if
+// it moved past the hysteresis band, writes memory.high/memory.max to the
+// slice's cgroup. Any failure other than the slice not existing yet (no jobs
+// running) permanently disables growth for this process: the ceiling reverts
+// to the floor and stays there, exactly like before this feature existed.
+func (a *Admitter) tickElastic() {
+	if a.limiter == nil {
+		return
+	}
+	mp, ok := a.probe.(MemAvailableProber)
+	if !ok {
+		return
+	}
+	a.ceilingMu.RLock()
+	degraded := a.degraded
+	cur := a.ceiling
+	a.ceilingMu.RUnlock()
+	if degraded {
+		return
+	}
+
+	avail, err := mp.MemAvailable()
+	if err != nil {
+		a.log.Warn("MemAvailable unavailable; elastic ceiling unchanged", "err", err)
+		return
+	}
+	floor := a.limits.MemoryBudget
+	next := computeCeiling(floor, avail, a.elastic.safetyMargin, a.elastic.maxCeiling)
+	if !crossedHysteresis(cur, next) {
+		return
+	}
+
+	err = a.limiter.SetLimits(next, liveMax(next, a.elastic.highMaxSlack))
+	a.ceilingMu.Lock()
+	defer a.ceilingMu.Unlock()
+	switch {
+	case err == nil:
+		a.ceiling = next
+		a.m.ceiling.Set(float64(next))
+	case errors.Is(err, fs.ErrNotExist):
+		// No jobs running yet: nothing to squeeze, and the write will
+		// succeed once the slice's cgroup exists. Still safe to admit
+		// against the higher ceiling in the meantime.
+		a.ceiling = next
+		a.m.ceiling.Set(float64(next))
+	default:
+		// Permission denied or some other non-transient failure: the
+		// limiter already logged it once. Revert and stop trying.
+		a.degraded = true
+		a.ceiling = floor
+		a.m.ceiling.Set(float64(floor))
+	}
+}
+
 // Snapshot reports the current budget and host readings.
 func (a *Admitter) Snapshot() core.BudgetSnapshot {
 	disk := a.readDisk()
 	psi := a.readPSI()
 	mem := a.readMemUse()
+	budget := a.liveBudget()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return core.BudgetSnapshot{
-		MemoryBudget:   a.limits.MemoryBudget,
-		MemoryReserved: a.reserved,
-		MemoryInUse:    mem.used,
-		Runners:        len(a.tickets),
-		MaxRunners:     a.limits.MaxRunners,
-		DiskUsedPct:    disk.usedPct,
-		DiskFreeBytes:  disk.freeBytes,
-		InodesFreePct:  disk.inodesFreePct,
-		PSI:            psi.v,
-		LastDenial:     a.lastDenial,
-		LastDenialAt:   a.lastDenialAt,
-		PerRepo:        maps.Clone(a.runners),
+		MemoryBudget:     budget,
+		MemoryFloor:      a.limits.MemoryBudget,
+		MemoryCeiling:    budget,
+		MemoryCeilingMax: a.elastic.maxCeiling,
+		MemoryReserved:   a.reserved,
+		MemoryInUse:      mem.used,
+		Runners:          len(a.tickets),
+		MaxRunners:       a.limits.MaxRunners,
+		DiskUsedPct:      disk.usedPct,
+		DiskFreeBytes:    disk.freeBytes,
+		InodesFreePct:    disk.inodesFreePct,
+		PSI:              psi.v,
+		LastDenial:       a.lastDenial,
+		LastDenialAt:     a.lastDenialAt,
+		PerRepo:          maps.Clone(a.runners),
 	}
 }
 
@@ -490,7 +599,8 @@ type metrics struct {
 	denials  *prometheus.CounterVec
 	reserved prometheus.Gauge
 	inUse    prometheus.Gauge
-	budget   prometheus.Gauge
+	floor    prometheus.Gauge
+	ceiling  prometheus.Gauge
 	diskUsed prometheus.Gauge
 	psi      *prometheus.GaugeVec
 }
@@ -509,9 +619,13 @@ func newMetrics() metrics {
 			Namespace: "lantern", Name: "memory_in_use_bytes",
 			Help: "Memory the CI slice actually uses (memory.current minus inactive page cache).",
 		}),
-		budget: prometheus.NewGauge(prometheus.GaugeOpts{
+		floor: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: "lantern", Name: "memory_budget_bytes",
-			Help: "Admission ceiling for summed memory reservations.",
+			Help: "Static admission floor (resources.memoryBudget): CI is always entitled to at least this much.",
+		}),
+		ceiling: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "lantern", Name: "memory_ceiling_bytes",
+			Help: "Live admission ceiling TryAcquire enforces now (the floor, or higher when elastic growth is active).",
 		}),
 		diskUsed: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: "lantern", Name: "disk_used_ratio",
@@ -525,7 +639,7 @@ func newMetrics() metrics {
 }
 
 func (m metrics) register(r prometheus.Registerer) error {
-	for _, c := range []prometheus.Collector{m.denials, m.reserved, m.inUse, m.budget, m.diskUsed, m.psi} {
+	for _, c := range []prometheus.Collector{m.denials, m.reserved, m.inUse, m.floor, m.ceiling, m.diskUsed, m.psi} {
 		if err := r.Register(c); err != nil {
 			return err
 		}

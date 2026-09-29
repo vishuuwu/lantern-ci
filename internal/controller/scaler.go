@@ -31,9 +31,11 @@ var _ listener.Scaler = (*scaler)(nil)
 func (s *scaler) HandleDesiredRunnerCount(_ context.Context, count int) (int, error) {
 	c, rs := s.c, s.rs
 	c.mu.Lock()
-	rs.desired = min(max(count, 0), s.cap)
+	rs.assigned = min(max(count, 0), s.cap)
+	rs.desired = min(max(rs.assigned, rs.warmMin), s.cap)
 	cur := c.activeCountLocked(rs)
-	c.log.Debug("desired runners", slog.String("repo", rs.name), slog.Int("desired", rs.desired), slog.Int("current", cur))
+	c.log.Debug("desired runners", slog.String("repo", rs.name), slog.Int("assigned", rs.assigned),
+		slog.Int("warmMin", rs.warmMin), slog.Int("desired", rs.desired), slog.Int("current", cur))
 	c.refreshCountsLocked(rs)
 	c.mu.Unlock()
 	rs.kick()
@@ -45,7 +47,13 @@ func (s *scaler) HandleJobStarted(_ context.Context, j *scaleset.JobStarted) err
 	now := c.clk.Now()
 	c.mu.Lock()
 	r := rs.runners[j.RunnerName]
+	warmHit := false
 	if r != nil {
+		if r.warm && !r.warmHit {
+			r.warmHit = true
+			warmHit = true
+			rs.status.WarmPoolHits++
+		}
 		r.state = stateBusy
 		r.jobID = j.JobID
 		r.jobName = j.JobDisplayName
@@ -57,6 +65,9 @@ func (s *scaler) HandleJobStarted(_ context.Context, j *scaleset.JobStarted) err
 	c.markDirtyLocked(rs.name)
 	c.mu.Unlock()
 
+	if warmHit {
+		c.m.WarmPoolHits.WithLabelValues(rs.name).Inc()
+	}
 	if !j.QueueTime.IsZero() && j.RunnerAssignTime.After(j.QueueTime) {
 		c.m.QueueWait.WithLabelValues(rs.name).Observe(j.RunnerAssignTime.Sub(j.QueueTime).Seconds())
 	}
@@ -91,7 +102,8 @@ func (s *scaler) HandleJobCompleted(_ context.Context, j *scaleset.JobCompleted)
 	// The listener delivers the lower assigned count only after all
 	// completions of a message are handled. Anticipate it, otherwise the
 	// pump sees one runner fewer against the old target and starts a spare.
-	rs.desired = max(rs.desired-1, 0)
+	rs.assigned = max(rs.assigned-1, 0)
+	rs.desired = min(max(rs.assigned, rs.warmMin), s.cap)
 	rs.status.LastJobAt = &now
 	var phaseEv, canaryEv *core.Event
 	if canaryPasses(result) && condStatus(rs.status.Conditions, v1alpha1.CondCanaryPassed) != v1alpha1.ConditionTrue {
@@ -159,15 +171,21 @@ func (c *Controller) activeCountLocked(rs *repoRuntime) int {
 }
 
 func (c *Controller) refreshCountsLocked(rs *repoRuntime) {
-	running := 0
+	running, warmIdle := 0, 0
 	for _, r := range rs.runners {
 		if r.state == stateBusy && !r.completed {
 			running++
 		}
+		if r.warm && r.state == stateIdle && !r.completed {
+			warmIdle++
+		}
 	}
-	pending := max(rs.desired-c.activeCountLocked(rs), 0)
-	if rs.status.RunningJobs != running || rs.status.PendingJobs != pending {
-		rs.status.RunningJobs, rs.status.PendingJobs = running, pending
+	// PendingJobs reflects real GitHub demand only (rs.assigned), never the
+	// warm pool topping itself up to spec.warmPool.min: a repo that just
+	// registered a min=3 pool at zero jobs shows 0 pending, not 3.
+	pending := max(rs.assigned-c.activeCountLocked(rs), 0)
+	if rs.status.RunningJobs != running || rs.status.PendingJobs != pending || rs.status.WarmPoolSize != warmIdle {
+		rs.status.RunningJobs, rs.status.PendingJobs, rs.status.WarmPoolSize = running, pending, warmIdle
 		c.markDirtyLocked(rs.name)
 	}
 }
@@ -181,6 +199,9 @@ type pumpConfig struct {
 	image      string
 	env        map[string]string
 	cache      bool
+	// warmTTL is the resolved spec.warmPool.ttl, applied as the idle-timeout
+	// override of a warm-started runner (0 when the pool is disabled).
+	warmTTL time.Duration
 }
 
 // pump starts runners while fewer exist than desired. It sleeps until woken
@@ -217,7 +238,7 @@ func (c *Controller) pumpOnce(ctx context.Context, rs *repoRuntime, pc pumpConfi
 	for ctx.Err() == nil {
 		now := c.clk.Now()
 		c.mu.Lock()
-		cur, want := c.activeCountLocked(rs), rs.desired
+		cur, want, assigned := c.activeCountLocked(rs), rs.desired, rs.assigned
 		c.refreshCountsLocked(rs)
 		if cur >= want || rs.deleting {
 			rs.waitReason = ""
@@ -244,18 +265,33 @@ func (c *Controller) pumpOnce(ctx context.Context, rs *repoRuntime, pc pumpConfi
 			}
 			return retryAt
 		}
+		// This slot is warm (spec.warmPool topping up) when the runners we
+		// already have already cover every scaleset-reported assigned job;
+		// otherwise it is needed for real, queued demand. Warm slots are
+		// strictly lower priority: see evictWarmRunner.
+		isWarm := cur >= assigned
+
 		c.mu.Lock()
 		profile := c.effectiveProfileLocked(rs, pc.profile)
 		c.mu.Unlock()
 		ticket, dec := c.deps.Admitter.TryAcquire(name, profile, pc.cap)
 		if !dec.Admitted {
-			c.noteWaiting(rs, dec.Reason)
+			if isWarm {
+				c.noteWarmDegraded(rs, dec.Reason)
+			} else {
+				c.noteWaiting(rs, dec.Reason)
+				// A real job needs to start but the budget is full; evict an
+				// idle warm runner (any repo, this one preferred) rather than
+				// leaving the job queued behind warm capacity it doesn't
+				// need yet. The freed ticket wakes the pump via Changed().
+				c.evictWarmRunner(ctx, name)
+			}
 			return now.Add(admissionRetry)
 		}
 
 		r := &runner{
 			id: newRunnerID(name), repo: name, state: stateStarting,
-			ticket: ticket, hasTicket: true, createdAt: now, profile: profile,
+			ticket: ticket, hasTicket: true, createdAt: now, profile: profile, warm: isWarm,
 		}
 		c.mu.Lock()
 		if rs.deleting || c.repos[name] != rs {
@@ -303,6 +339,68 @@ func (c *Controller) noteWaiting(rs *repoRuntime, reason string) {
 	if emit {
 		c.event(rs.name, core.EventNormal, "Waiting", "Waiting: %s (%d job(s) pending)", reason, pending)
 	}
+}
+
+// noteWarmDegraded records that spec.warmPool.min could not be fully
+// admitted and emits a throttled event, so a repo whose pool is
+// permanently short of budget logs once, not on every pump cycle.
+func (c *Controller) noteWarmDegraded(rs *repoRuntime, reason string) {
+	now := c.clk.Now()
+	c.mu.Lock()
+	emit := reason != rs.warmDegradeReason || now.Sub(rs.warmDegradeAt) >= waitingEventInterval
+	if emit {
+		rs.warmDegradeReason, rs.warmDegradeAt = reason, now
+	}
+	size, wantMin := rs.status.WarmPoolSize, rs.warmMin
+	c.mu.Unlock()
+	if emit {
+		c.event(rs.name, core.EventWarning, "WarmPoolDegraded",
+			"warm pool short of spec.warmPool.min (%d of %d idle): %s", size, wantMin, reason)
+	}
+}
+
+// evictWarmRunner stops one idle warm runner to free its admission ticket
+// for a real job, preferring an excess warm runner of preferRepo (oldest
+// first) before another repository's. It only ever touches warm, idle,
+// still-ticketed runners: a runner already covering an assigned job is
+// never evicted. The stop is asynchronous (the ticket frees once the exit
+// is processed and wakes every pump via Admitter.Changed()), so this does
+// not itself guarantee the caller's retry succeeds immediately.
+func (c *Controller) evictWarmRunner(ctx context.Context, preferRepo string) bool {
+	c.mu.Lock()
+	var victim *runner
+	better := func(a *runner) bool {
+		if victim == nil {
+			return true
+		}
+		aPref, vPref := a.repo == preferRepo, victim.repo == preferRepo
+		if aPref != vPref {
+			return aPref
+		}
+		return a.createdAt.Before(victim.createdAt)
+	}
+	for _, r := range c.runners {
+		if r.state != stateIdle || !r.warm || r.completed || !r.hasTicket {
+			continue
+		}
+		if better(r) {
+			victim = r
+		}
+	}
+	var id string
+	if victim != nil {
+		id = victim.id
+	}
+	c.mu.Unlock()
+	if id == "" {
+		return false
+	}
+	c.log.Info("evicting idle warm-pool runner to admit a job", slog.String("runner", id), slog.String("forRepo", preferRepo))
+	if err := c.deps.Executor.Stop(ctx, id, 0); err != nil {
+		c.log.Warn("evicting warm-pool runner", slog.String("runner", id), slog.Any("err", err))
+		return false
+	}
+	return true
 }
 
 // startRunner acquires a lease, mints a JIT config and starts the container.
@@ -356,9 +454,13 @@ func (c *Controller) startRunner(ctx context.Context, rs *repoRuntime, r *runner
 	}
 	c.mu.Unlock()
 
+	var idleTimeout time.Duration
+	if r.warm {
+		idleTimeout = pc.warmTTL
+	}
 	h, err := c.deps.Executor.Start(ctx, core.RunnerSpec{
 		ID: r.id, RepoName: name, GitHub: pc.repo.Spec.GitHub, JITConfig: jit.EncodedJITConfig,
-		Image: pc.image, Profile: r.profile, Lease: lease, Env: pc.env,
+		Image: pc.image, Profile: r.profile, Lease: lease, Env: pc.env, IdleTimeout: idleTimeout,
 	})
 	if err != nil {
 		c.startFailed(ctx, rs, r, pc, "starting container", err, true)

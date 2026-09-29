@@ -15,6 +15,8 @@ func TestNewRegistersSpecNames(t *testing.T) {
 	m.JobsTotal.WithLabelValues("r", "succeeded").Inc()
 	m.JobDuration.WithLabelValues("r").Observe(10)
 	m.QueueWait.WithLabelValues("r").Observe(1)
+	m.WarmPoolHits.WithLabelValues("r").Inc()
+	m.WarmPoolSize.WithLabelValues("r").Set(2)
 
 	families, err := reg.Gather()
 	require.NoError(t, err)
@@ -27,6 +29,8 @@ func TestNewRegistersSpecNames(t *testing.T) {
 		"lantern_jobs_total",
 		"lantern_job_duration_seconds",
 		"lantern_queue_wait_seconds",
+		"lantern_warm_pool_hits_total",
+		"lantern_warm_pool_size",
 	}, names)
 }
 
@@ -35,10 +39,14 @@ func TestNilRegistererAndForgetRepo(t *testing.T) {
 	m.JobsTotal.WithLabelValues("a", "failed").Inc()
 	m.JobsTotal.WithLabelValues("b", "failed").Inc()
 	m.Runners.WithLabelValues("a", "idle").Set(2)
+	m.WarmPoolHits.WithLabelValues("a").Inc()
+	m.WarmPoolSize.WithLabelValues("a").Set(1)
 
 	m.ForgetRepo("a")
 	require.Equal(t, 1, count(m.JobsTotal))
 	require.Equal(t, 0, count(m.Runners))
+	require.Equal(t, 0, count(m.WarmPoolHits))
+	require.Equal(t, 0, count(m.WarmPoolSize))
 }
 
 func count(c prometheus.Collector) int {

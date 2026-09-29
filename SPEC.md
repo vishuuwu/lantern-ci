@@ -68,7 +68,7 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
   | 67 | out of disk | yes |
   | any other non-zero code, or OOMKilled | failure; the executor decides | yes, if `job-start` was never reached |
 
-- **Container labels:** `dev.lantern.managed=true`, `dev.lantern.runner=<id>`, `dev.lantern.repo=<repoName>`, `dev.lantern.lease=<leaseID>`, `dev.lantern.created=<unix>`, `dev.lantern.instance=<config instance>`. A daemon lists, watches, stops and adopts only containers of its own instance; a container without the instance label belongs to `default`.
+- **Container labels:** `dev.lantern.managed=true`, `dev.lantern.runner=<id>`, `dev.lantern.repo=<repoName>`, `dev.lantern.lease=<leaseID>`, `dev.lantern.created=<unix>`, `dev.lantern.instance=<config instance>`, `dev.lantern.timeout=<seconds>` (job timeout), `dev.lantern.idle-timeout=<seconds>` (per-runner override of `runner.idleTimeout`, absent = the daemon default; a `spec.warmPool` runner carries its repository's `warmPool.ttl` here). A daemon lists, watches, stops and adopts only containers of its own instance; a container without the instance label belongs to `default`.
 - **Limits:**
   - `--cgroup-parent=<slice>`, `--memory=MemoryLimit`, `--memory-swap=MemoryLimit`, `--memory-reservation=MemoryReserve`
   - MemoryLimit defaults to `resources.memoryMax` (burstable); MemoryReserve is the profile's, raised to the repository's learned reservation: clamp(p90 of the last 10 jobs' resident peaks (anon + shmem + kernel from `memory.stat`, no page cache) × 1.15, profile reserve, min(MemoryLimit, 60% of the budget)) (ADR-012)
@@ -80,6 +80,14 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
   - `sysbox-runc` → no privileged flag.
   - `privileged` → `--privileged` (a fallback; a warning appears in status).
   - `none` → no inner dockerd.
+
+## Warm pool (`spec.warmPool`)
+- `min` idle runners are started proactively, before any job is queued, so the ~20-30s cold-start tax (dockerd boot + GitHub registration) happens ahead of time. A warm runner is **not a different kind of runner**: same JIT config, same registration, same single-use lifecycle; it is just started earlier. `min` is clamped to `defaults.warmPoolMax` and to the repository's own `maxConcurrentJobs`.
+- The scaler's target is `max(scaleset-reported assigned jobs, warmMin)` (clamped to the repo's cap); a warm runner that GitHub assigns a job to is indistinguishable from any other from that point on, and its eventual exit (job done) is what tops the pool back up, via the normal exit → pump-wakes → starts-a-replacement path. Nothing scale-down-specific is needed.
+- **Priority:** a warm runner is always lower priority than one covering an actual assigned job. If admission is full when a real job needs to start, the controller stops (evicts) an idle warm runner first rather than leaving the job queued or denying it; see `evictWarmRunner` in `internal/controller/scaler.go`. Eviction is not an infra failure and never opens the breaker.
+- **TTL:** `ttl` (default 15m, matching `runner.idleTimeout`) reaches the executor as `RunnerSpec.IdleTimeout` / the `dev.lantern.idle-timeout` label, which overrides `runner.idleTimeout` for that one container. This reuses the executor's existing idle-timeout reap (a runner that never reaches `job-start` is stopped) instead of adding a second mechanism; a warm runner that outlives its ttl with nothing queued is cycled the same way.
+- **Degradation:** if the budget cannot fit `min`, Lantern starts as many as fit, logs/events once (`WarmPoolDegraded`, throttled like `Waiting`) and keeps retrying as capacity frees. It never blocks or denies a real job's admission in favour of warm capacity.
+- `min: 0` (the default) is exactly today's behaviour: nothing starts before GitHub reports an assigned job.
 
 ## Conventions
 - **Logging:** `log/slog`. Loggers come from the constructor; don't use a global. Never log tokens, the JIT config or private keys.
@@ -93,7 +101,7 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
 ## Metrics names (prometheus, namespace `lantern_`)
 - `runners{repo,state}`
 - `admission_denials_total{reason}`
-- `memory_reserved_bytes`, `memory_budget_bytes`
+- `memory_reserved_bytes`, `memory_budget_bytes` (the static floor), `memory_ceiling_bytes` (the live elastic ceiling; ADR-013)
 - `disk_used_ratio`
 - `psi_some_avg10{resource}`
 - `breaker_open{repo}`
@@ -101,3 +109,4 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
 - `job_duration_seconds{repo}`
 - `queue_wait_seconds{repo}`
 - `cache_bytes{repo}`, `cache_hits_total{repo}`
+- `warm_pool_size{repo}` (idle `spec.warmPool` runners held ready), `warm_pool_hits_total{repo}` (jobs that started instantly on one)

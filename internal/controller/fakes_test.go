@@ -565,6 +565,18 @@ func (e *fakeExecutor) stoppedCount() int {
 	return len(e.stopped)
 }
 
+// startSpec returns the RunnerSpec Start was called with for id, if any.
+func (e *fakeExecutor) startSpec(id string) (core.RunnerSpec, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, s := range e.starts {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	return core.RunnerSpec{}, false
+}
+
 // ---------- cache ----------
 
 type fakeCache struct {

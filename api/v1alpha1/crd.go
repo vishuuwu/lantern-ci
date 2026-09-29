@@ -42,6 +42,8 @@ var schemaOverrides = map[string]map[string]any{
 	"spec.jobs.newJobs":      {"default": string(DefaultNewJobs)},
 	"spec.jobs.run[]":        {"pattern": jobKeyPattern},
 	"spec.jobs.known[]":      {"pattern": jobKeyPattern},
+	"spec.warmPool.min":      {"minimum": 0, "default": 0},
+	"spec.warmPool.ttl":      {"default": DefaultWarmPoolTTL},
 }
 
 // jobKeyPattern mirrors ValidJobKey.

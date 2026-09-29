@@ -44,12 +44,22 @@ const (
 	defaultPidsLimit         = 8192
 	defaultBreakerThreshold  = 3
 	defaultMaxConcurrentJobs = 8
+	defaultWarmPoolMax       = 3
 
 	// Auto memory budget: this share of the memory not promised to other
 	// slices, never below minAutoBudget, always leaving hostHeadroom free.
 	autoBudgetShare = 0.35
 	minAutoBudget   = 2 * gi
 	hostHeadroom    = 2 * gi
+
+	// Elastic ceiling defaults (ADR-013). defaultMemoryMaxCeilingMultiple:
+	// an idle host still never lets CI balloon past 2x its guaranteed
+	// floor, which keeps the absolute cap proportional to how big a host
+	// already told us it is (via the floor formula above) instead of a
+	// fixed number that would be wrong on a very small or very large box.
+	defaultMemorySafetyMargin       = 2 * gi
+	defaultMemoryMaxCeilingMultiple = 2
+	defaultMemoryCeilingInterval    = 4 * time.Second
 
 	// SysboxRuntime is the docker runtime name registered by sysbox.
 	SysboxRuntime = "sysbox-runc"
@@ -139,6 +149,12 @@ type ResolvedResources struct {
 	MaxCPUPressure    float64
 	OOMScoreAdj       int
 	MaxRunners        int
+	// MemorySafetyMargin, MemoryMaxCeiling and MemoryCeilingInterval
+	// configure the elastic ceiling above MemoryBudget (the floor); see
+	// ADR-013 and internal/admission.
+	MemorySafetyMargin    int64
+	MemoryMaxCeiling      int64
+	MemoryCeilingInterval time.Duration
 }
 
 type ResolvedDisk struct {
@@ -190,6 +206,8 @@ type ResolvedRepoDefaults struct {
 	MaxConcurrentJobs int
 	Profile           string
 	PreflightInterval time.Duration
+	// WarmPoolMax caps spec.warmPool.min for every repository. Default 3.
+	WarmPoolMax int
 }
 
 // Resolve applies every default, derives host-dependent values from facts and
@@ -296,6 +314,7 @@ func (r *resolver) resolve() Resolved {
 		MaxConcurrentJobs: orInt(c.Defaults.MaxConcurrentJobs, defaultMaxConcurrentJobs),
 		Profile:           orStr(c.Defaults.Profile, DefaultProfile),
 		PreflightInterval: orDur(c.Defaults.PreflightInterval, 6*time.Hour),
+		WarmPoolMax:       orInt(c.Defaults.WarmPoolMax, defaultWarmPoolMax),
 	}
 	if len(c.Defaults.Labels) > 0 {
 		out.Defaults.Labels = slices.Clone(c.Defaults.Labels)
@@ -333,6 +352,7 @@ func (r *resolver) resources() ResolvedResources {
 
 	res.CPUs, res.CPUCount = r.cpuset(c)
 	res.MemoryBudget, res.MemoryMax = r.memory(c)
+	res.MemorySafetyMargin, res.MemoryMaxCeiling, res.MemoryCeilingInterval = r.elasticCeiling(c, res.MemoryBudget)
 	return res
 }
 
@@ -401,6 +421,26 @@ func (r *resolver) memory(c Resources) (budget, memMax int64) {
 		r.fail("resources.memoryMax (%s) is below resources.memoryBudget (%s)", FormatBytes(memMax), FormatBytes(budget))
 	}
 	return budget, memMax
+}
+
+// elasticCeiling resolves the elastic-memory settings above the floor
+// (budget): how much free host memory to always leave for everything else,
+// the absolute cap on how far CI may grow into it, and how often to
+// recompute. See ADR-013.
+func (r *resolver) elasticCeiling(c Resources, budget int64) (safetyMargin, maxCeiling int64, interval time.Duration) {
+	safetyMargin = r.bytes(c.MemorySafetyMargin, defaultMemorySafetyMargin)
+	if safetyMargin < 0 {
+		r.fail("resources.memorySafetyMargin must not be negative")
+	}
+	maxCeiling = r.bytes(c.MemoryMaxCeiling, budget*defaultMemoryMaxCeilingMultiple)
+	if budget > 0 && maxCeiling < budget {
+		r.fail("resources.memoryMaxCeiling (%s) is below resources.memoryBudget (%s)", FormatBytes(maxCeiling), FormatBytes(budget))
+	}
+	interval = orDur(c.MemoryCeilingInterval, defaultMemoryCeilingInterval)
+	if interval < time.Second {
+		r.warn("resources.memoryCeilingInterval %s is under a second; cgroup writes will thrash on load noise", FormatDuration(interval))
+	}
+	return safetyMargin, maxCeiling, interval
 }
 
 func (r *resolver) disk() ResolvedDisk {

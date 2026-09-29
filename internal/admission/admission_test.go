@@ -99,7 +99,7 @@ func newHarness(t *testing.T, l Limits, p *fakeProbe) harness {
 	t.Helper()
 	clk := &fakeClock{t: time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)}
 	reg := prometheus.NewRegistry()
-	a, err := New(l, p, Options{Now: clk.Now, Registerer: reg}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	a, err := New(l, p, nil, Options{Now: clk.Now, Registerer: reg}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	require.NoError(t, err)
 	return harness{a: a, probe: p, clock: clk, reg: reg}
 }
@@ -147,15 +147,15 @@ func matches(m *dto.Metric, labels []string) bool {
 
 func TestNewValidates(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	_, err := New(Limits{MaxRunners: 1}, healthyProbe(), Options{}, log)
+	_, err := New(Limits{MaxRunners: 1}, healthyProbe(), nil, Options{}, log)
 	require.ErrorContains(t, err, "memory budget")
-	_, err = New(Limits{MemoryBudget: gi}, healthyProbe(), Options{}, log)
+	_, err = New(Limits{MemoryBudget: gi}, healthyProbe(), nil, Options{}, log)
 	require.ErrorContains(t, err, "max runners")
 
 	reg := prometheus.NewRegistry()
-	_, err = New(limits(), healthyProbe(), Options{Registerer: reg}, log)
+	_, err = New(limits(), healthyProbe(), nil, Options{Registerer: reg}, log)
 	require.NoError(t, err)
-	_, err = New(limits(), healthyProbe(), Options{Registerer: reg}, log)
+	_, err = New(limits(), healthyProbe(), nil, Options{Registerer: reg}, log)
 	require.ErrorContains(t, err, "register metrics")
 }
 
@@ -166,6 +166,7 @@ func TestLimitsFrom(t *testing.T) {
 		MemoryBudget: 8 * gi, MaxRunners: 64, DataDir: "/var/lib/lantern",
 		DiskStopPercent: 85, DiskMinFree: 20 * gi, MinFreeInodesPercent: 5,
 		MaxMemoryPressure: 20, MaxIOPressure: 40,
+		MemorySafetyMargin: 2 * gi, MemoryMaxCeiling: 16 * gi, MemoryCeilingInterval: 4 * time.Second,
 	}, LimitsFrom(r))
 }
 
@@ -413,7 +414,10 @@ func TestSnapshotAndMetrics(t *testing.T) {
 	snap := h.a.Snapshot()
 	snap.LastDenialAt = time.Time{}
 	require.Equal(t, core.BudgetSnapshot{
-		MemoryBudget: 10 * gi, MemoryReserved: 5 * gi, Runners: 2, MaxRunners: 10,
+		// No limiter/MemAvailableProber configured: the elastic ceiling
+		// stays pinned to the floor, exactly like before this feature.
+		MemoryBudget: 10 * gi, MemoryFloor: 10 * gi, MemoryCeiling: 10 * gi, MemoryCeilingMax: 10 * gi,
+		MemoryReserved: 5 * gi, Runners: 2, MaxRunners: 10,
 		DiskUsedPct: 40, DiskFreeBytes: 100 * gi, InodesFreePct: 90,
 		PSI:     core.PSI{CPU: 1, Memory: 2, IO: 3},
 		PerRepo: map[string]int{"a": 1, "b": 1},
@@ -422,6 +426,7 @@ func TestSnapshotAndMetrics(t *testing.T) {
 	require.Equal(t, 1, h.a.Snapshot().PerRepo["a"], "snapshot is a copy")
 
 	require.Equal(t, float64(10*gi), h.metric(t, "lantern_memory_budget_bytes"))
+	require.Equal(t, float64(10*gi), h.metric(t, "lantern_memory_ceiling_bytes"))
 	require.Equal(t, float64(5*gi), h.metric(t, "lantern_memory_reserved_bytes"))
 	require.Equal(t, 0.4, h.metric(t, "lantern_disk_used_ratio"))
 	require.Equal(t, 2.0, h.metric(t, "lantern_psi_some_avg10", "resource", "memory"))
@@ -432,7 +437,7 @@ func TestRunWakesWaiters(t *testing.T) {
 	p := healthyProbe()
 	p.psi.IO = 90
 	clk := &fakeClock{t: time.Now()}
-	a, err := New(limits(), p, Options{Now: clk.Now, WakeInterval: 5 * time.Millisecond, ProbeTTL: time.Nanosecond},
+	a, err := New(limits(), p, nil, Options{Now: clk.Now, WakeInterval: 5 * time.Millisecond, ProbeTTL: time.Nanosecond},
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	require.NoError(t, err)
 
@@ -532,7 +537,7 @@ func TestMemoryInUse(t *testing.T) {
 			p := &memProbe{fakeProbe: healthyProbe(), used: tc.used, err: tc.err}
 			clk := &fakeClock{t: time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)}
 			reg := prometheus.NewRegistry()
-			a, err := New(limits(), p, Options{Now: clk.Now, Registerer: reg}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			a, err := New(limits(), p, nil, Options{Now: clk.Now, Registerer: reg}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			require.NoError(t, err)
 			h := harness{a: a, clock: clk, reg: reg}
 

@@ -103,6 +103,11 @@ spec:
     enabled: true              # warm per-repo caches (inner docker layers, package caches)
     maxLeases: 4               # cache dirs in the pool; each job leases one exclusively
     maxBytes: 40Gi             # cap for this repo's pool
+  warmPool:
+    min: 0                     # 0 (default): disabled, no idle runners kept ready
+    # min: 2                   # keep 2 idle, pre-registered runners ready so jobs skip the
+                                # ~20-30s cold start; clamped to lantern.yaml defaults.warmPoolMax
+    # ttl: 15m                 # how long an idle warm runner may sit before it is cycled
   forkPolicy: deny
   # deny (default):   preflight fails if fork PRs could run here without approval
   # require-approval: allowed when the repo requires approval for ALL outside contributors
@@ -143,6 +148,8 @@ The profiles (from `lantern.yaml`) set the per-job reservation used for admissio
 | light | 1Gi | 2Gi | 2 | 15Gi |
 | default | 2Gi | 4Gi | 4 | 25Gi |
 | heavy | 4Gi | 8Gi | 6 | 40Gi |
+
+`spec.warmPool.min` keeps that many idle, pre-registered runners ready at all times, even with no job queued, so a job assigned to one starts instantly instead of paying the cold-start tax. A warm runner is exactly like any other: single job, then replaced. It costs the same memory reservation as a real job of the repository's profile, is strictly lower priority (a real job evicts an idle warm one if the budget is tight rather than waiting behind it), and is torn down after `ttl` if nothing is ever queued for it. `status.warmPoolSize` and `status.warmPoolHits` (and `lanternctl describe repo`) show how many are ready and how many jobs it has saved a cold start for.
 
 ## 3. Apply
 

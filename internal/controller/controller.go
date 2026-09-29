@@ -55,6 +55,8 @@ type RepoDefaults struct {
 	MaxConcurrentJobs int           // default 8
 	Profile           string        // default "default"
 	PreflightInterval time.Duration // default 6h
+	// WarmPoolMax caps spec.warmPool.min for every repository. Default 3.
+	WarmPoolMax int
 }
 
 // Settings are resolved daemon settings (sizes already parsed).
@@ -104,6 +106,11 @@ const (
 	waitingEventInterval = 5 * time.Minute
 	skippedEventInterval = 10 * time.Minute
 	tokenExpiryWarning   = 7 * 24 * time.Hour
+	// defaultWarmPoolMax is the fallback for Settings.Defaults.WarmPoolMax.
+	defaultWarmPoolMax = 3
+	// defaultWarmPoolTTL is used when spec.warmPool.min > 0 and ttl is unset
+	// (defaulting in api/v1alpha1 normally fills this in first).
+	defaultWarmPoolTTL = 15 * time.Minute
 )
 
 // Optional capabilities discovered by type assertion so the core contracts
@@ -164,7 +171,13 @@ type repoRuntime struct {
 	done   chan struct{}
 
 	// scaling
-	desired       int
+	desired int // max(assigned, warmMin), clamped to cap: the pump's target
+	// assigned is the scaleset-reported job demand alone (what desired used
+	// to be before spec.warmPool); status.PendingJobs is derived from it so
+	// warm-pool topping-up never reads as jobs waiting.
+	assigned      int
+	warmMin       int           // resolved+clamped spec.warmPool.min; 0 = disabled
+	warmTTL       time.Duration // resolved spec.warmPool.ttl
 	runners       map[string]*runner
 	awaiting      map[string]time.Time // runner names that exited mid-job; completion not yet seen
 	inflight      int
@@ -174,13 +187,15 @@ type repoRuntime struct {
 	wake          chan struct{}
 	exitSig       chan struct{} // closed and replaced whenever a runner exits
 
-	waitReason    string
-	waitEventAt   time.Time
-	canarySince   time.Time
-	canaryGen     int64 // generation a dispatch canary was sent for
-	defaultBranch string
-	preflighting  bool
-	skipEventAt   map[string]time.Time // job -> last "Skipped job" event
+	waitReason        string
+	waitEventAt       time.Time
+	warmDegradeReason string
+	warmDegradeAt     time.Time // throttles "warm pool short of min" events
+	canarySince       time.Time
+	canaryGen         int64 // generation a dispatch canary was sent for
+	defaultBranch     string
+	preflighting      bool
+	skipEventAt       map[string]time.Time // job -> last "Skipped job" event
 
 	peaks []int64 // memory peaks of the last jobs, oldest first
 }
@@ -202,6 +217,15 @@ type runner struct {
 	jobID        string
 	jobName      string
 	workflowRef  string
+	// warm is true when this runner was started to fill spec.warmPool.min
+	// rather than to cover a scaleset-reported assigned job (decided once,
+	// at creation, from the active count vs assigned demand at that
+	// moment). It is lower priority than a non-warm runner for admission:
+	// see evictWarmRunner.
+	warm bool
+	// warmHit is set the first time a warm runner is assigned a job, so a
+	// redelivered JobStarted message cannot double-count the hit.
+	warmHit bool
 }
 
 const (
@@ -267,6 +291,9 @@ func New(deps Deps, set Settings) (*Controller, error) {
 	}
 	if set.Defaults.PreflightInterval <= 0 {
 		set.Defaults.PreflightInterval = 6 * time.Hour
+	}
+	if set.Defaults.WarmPoolMax <= 0 {
+		set.Defaults.WarmPoolMax = defaultWarmPoolMax
 	}
 	if set.RunnerGroupDefault == "" {
 		set.RunnerGroupDefault = defaultRunnerGroup
@@ -479,6 +506,29 @@ func (c *Controller) repoCap(repo v1alpha1.Repository) int {
 		return repo.Spec.MaxConcurrentJobs
 	}
 	return c.set.Defaults.MaxConcurrentJobs
+}
+
+// warmPoolFor resolves spec.warmPool for repo, clamped to
+// defaults.WarmPoolMax and the repository's own concurrency cap. min <= 0
+// disables the pool (the default: today's behaviour, byte for byte).
+func (c *Controller) warmPoolFor(repo v1alpha1.Repository, cap int) (min int, ttl time.Duration) {
+	min = repo.Spec.WarmPool.Min
+	if min <= 0 {
+		return 0, 0
+	}
+	if max := c.set.Defaults.WarmPoolMax; max > 0 && min > max {
+		min = max
+	}
+	if cap > 0 && min > cap {
+		min = cap
+	}
+	ttl = defaultWarmPoolTTL
+	if repo.Spec.WarmPool.TTL != "" {
+		if d, err := time.ParseDuration(repo.Spec.WarmPool.TTL); err == nil && d > 0 {
+			ttl = d
+		}
+	}
+	return min, ttl
 }
 
 func (c *Controller) cacheEnabled(repo v1alpha1.Repository) bool {

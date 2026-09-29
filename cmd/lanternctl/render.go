@@ -209,6 +209,7 @@ func renderDescribe(w io.Writer, r v1alpha1.Repository, runners []core.RunnerRec
 	row(tw, "  Image:", orDefaultString(s.Image))
 	row(tw, "  Fork Policy:", orNone(string(s.ForkPolicy)))
 	row(tw, "  Cache:", describeCache(s.Cache))
+	row(tw, "  Warm Pool:", describeWarmPool(s.WarmPool))
 	row(tw, "  Canary:", describeCanary(s.Canary))
 	row(tw, "  Cutover Variable:", orNone(s.Cutover.Variable))
 	row(tw, "  Ignored Jobs:", joinOrNone(s.IgnoreJobs))
@@ -224,6 +225,10 @@ func renderDescribe(w io.Writer, r v1alpha1.Repository, runners []core.RunnerRec
 	}
 	row(tw, "  Running Jobs:", strconv.Itoa(st.RunningJobs))
 	row(tw, "  Pending Jobs:", strconv.Itoa(st.PendingJobs))
+	if s.WarmPool.Min > 0 {
+		row(tw, "  Warm Pool Idle:", strconv.Itoa(st.WarmPoolSize))
+		row(tw, "  Warm Pool Hits:", strconv.FormatInt(st.WarmPoolHits, 10))
+	}
 	row(tw, "  Cutover Active:", strconv.FormatBool(st.CutoverActive))
 	row(tw, "  Last Job:", timestamp(now, st.LastJobAt))
 	row(tw, "  Last Preflight:", timestamp(now, st.LastPreflight))
@@ -333,6 +338,13 @@ func describeCache(c v1alpha1.CacheSpec) string {
 	parts = append(parts, "max leases "+orDaemonDefault(c.MaxLeases))
 	parts = append(parts, "max size "+orDefaultString(c.MaxBytes))
 	return strings.Join(parts, ", ")
+}
+
+func describeWarmPool(w v1alpha1.WarmPoolSpec) string {
+	if w.Min <= 0 {
+		return "disabled"
+	}
+	return fmt.Sprintf("min %d, ttl %s", w.Min, orDefaultString(w.TTL))
 }
 
 func describeCanary(c v1alpha1.CanarySpec) string {
@@ -453,6 +465,8 @@ func renderStatus(w io.Writer, st core.SystemStatus, now time.Time) {
 	}
 	row(tw, "  Memory:", fmt.Sprintf("%s %s / %s reserved (%.0f%%)", bar(memRatio, 20),
 		formatBytes(b.MemoryReserved), formatBytes(b.MemoryBudget), memRatio*100))
+	row(tw, "  Elastic Ceiling:", fmt.Sprintf("floor %s, now %s, max %s",
+		formatBytes(b.MemoryFloor), formatBytes(b.MemoryCeiling), formatBytes(b.MemoryCeilingMax)))
 	runRatio := 0.0
 	if b.MaxRunners > 0 {
 		runRatio = float64(b.Runners) / float64(b.MaxRunners)

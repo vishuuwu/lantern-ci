@@ -40,12 +40,30 @@ resources:
   # gets idle capacity but yields under contention.
   cpuWeight: 25
   ioWeight: 25
-  # Admission ceiling for the summed memory reservations of running jobs.
+  # Admission FLOOR: CI is always entitled to reserve at least this much.
   # "" = auto: 35% of (MemTotal - memory.min of other top-level slices),
   # at least 2Gi, and always leaving 2Gi for the host.
   memoryBudget: ""
-  # Hard memory cap of the slice. "" = memoryBudget * 1.2.
+  # Starting/fallback hard memory cap of the slice, rendered once at
+  # install. "" = memoryBudget * 1.2. While lanternd is running and able to
+  # write cgroup limits live, the actual memory.high/memory.max in effect
+  # track the elastic ceiling below instead (ADR-013).
   memoryMax: ""
+  # Elastic ceiling above memoryBudget (ADR-013): admission and the live
+  # slice cgroup may use free host memory up to
+  # memoryBudget + max(0, MemAvailable - memorySafetyMargin), capped by
+  # memoryMaxCeiling, recomputed every memoryCeilingInterval. It reverts to
+  # the floor within one interval once memory is needed elsewhere, and
+  # stays at the floor if lanternd was never granted CAP_SYS_RESOURCE to
+  # write cgroup limits live.
+  # Free memory always left for the rest of the host. "" = 2Gi.
+  memorySafetyMargin: ""
+  # Absolute cap on the elastic ceiling, so an idle host never lets CI
+  # balloon unbounded. "" = memoryBudget * 2.
+  memoryMaxCeiling: ""
+  # How often the ceiling is recomputed and, if it moved enough, written
+  # live.
+  memoryCeilingInterval: 4s
   # PSI avg10 "some" percentages above which admission pauses.
   # A negative value disables a check; for CPU, 0 also disables it.
   maxMemoryPressure: 20
@@ -165,6 +183,9 @@ defaults:
   profile: default
   # How often preflight re-checks each repository.
   preflightInterval: 6h
+  # Caps spec.warmPool.min for every repository, so a misconfigured repo
+  # cannot request an unbounded pool of idle runners.
+  warmPoolMax: 3
 
 console:
   # Web console (http://127.0.0.1:9480). "off" disables it. It serves plain

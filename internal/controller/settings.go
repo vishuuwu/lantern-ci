@@ -17,6 +17,7 @@ func SettingsFromConfig(r config.Resolved, host core.HostFacts, warnings []strin
 			MaxConcurrentJobs: r.Defaults.MaxConcurrentJobs,
 			Profile:           r.Defaults.Profile,
 			PreflightInterval: r.Defaults.PreflightInterval,
+			WarmPoolMax:       r.Defaults.WarmPoolMax,
 		},
 		CacheEnabled:    r.Cache.Enabled,
 		DataDir:         r.DataDir,

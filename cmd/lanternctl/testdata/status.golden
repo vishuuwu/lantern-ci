@@ -9,7 +9,8 @@ Host:
   Docker Runtimes:   runc, sysbox-runc
   Data Filesystem:   xfs (project quota: yes)
 Budget:
-  Memory:             [########............] 4.0Gi / 10.0Gi reserved (40%)
+  Memory:             [######..............] 4.0Gi / 13.0Gi reserved (31%)
+  Elastic Ceiling:    floor 10.0Gi, now 13.0Gi, max 20.0Gi
   Runners:            [#...................] 3 / 64
   Disk:               [###########.........] 55% used, 80.0Gi free, 97% inodes free
   Pressure (avg10):   cpu 12.5%, memory 0.4%, io 3.0%

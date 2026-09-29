@@ -203,6 +203,7 @@ func validateSpec(v *validator, s RepositorySpec) {
 	}
 	validateJobs(v, s.Jobs)
 	validateCanary(v, s.Canary)
+	validateWarmPool(v, s.WarmPool)
 	if !envName.MatchString(s.Cutover.Variable) || strings.HasPrefix(strings.ToUpper(s.Cutover.Variable), "GITHUB_") {
 		v.add("spec.cutover.variable", s.Cutover.Variable, "must be a GitHub Actions variable name (letters, digits, '_'; not starting with GITHUB_)")
 	}
@@ -258,6 +259,17 @@ func validateJobs(v *validator, j JobsSpec) {
 func ValidJobKey(key string) bool {
 	file, job, ok := strings.Cut(key, ":")
 	return ok && workflowFile.MatchString(file) && jobID.MatchString(job)
+}
+
+func validateWarmPool(v *validator, w WarmPoolSpec) {
+	if w.Min < 0 {
+		v.add("spec.warmPool.min", fmt.Sprint(w.Min), "must be >= 0")
+	}
+	if w.TTL != "" {
+		if d, err := time.ParseDuration(w.TTL); err != nil || d <= 0 {
+			v.add("spec.warmPool.ttl", w.TTL, "must be a positive duration such as 15m")
+		}
+	}
 }
 
 func validateCanary(v *validator, c CanarySpec) {

@@ -33,6 +33,7 @@ import (
 	"github.com/fastcode/lantern/internal/executor"
 	"github.com/fastcode/lantern/internal/fsquota"
 	"github.com/fastcode/lantern/internal/github"
+	"github.com/fastcode/lantern/internal/hostinfo"
 	"github.com/fastcode/lantern/internal/metrics"
 	"github.com/fastcode/lantern/internal/preflight"
 	"github.com/fastcode/lantern/internal/store"
@@ -89,7 +90,13 @@ func serve(ctx context.Context, configPath string) error {
 		return err
 	}
 
-	adm, err := admission.New(admission.LimitsFrom(cfg), res.probe, admission.Options{Registerer: reg}, logger.With("component", "admission"))
+	// SliceLimiter writes memory.high/memory.max straight to the CI slice's
+	// cgroup so already-running jobs are squeezed within seconds of the
+	// elastic ceiling shrinking, not just refused at admission. Root is ""
+	// (the real filesystem); a missing capability degrades to a logged
+	// warning and the static floor (see internal/admission.tickElastic).
+	sliceLimiter := hostinfo.NewSliceLimiter("", cfg.Resources.Slice, logger.With("component", "admission"))
+	adm, err := admission.New(admission.LimitsFrom(cfg), res.probe, sliceLimiter, admission.Options{Registerer: reg}, logger.With("component", "admission"))
 	if err != nil {
 		return err
 	}

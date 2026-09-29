@@ -82,6 +82,28 @@ subtree_memory_min() {
 	echo $((own > kids ? own : kids))
 }
 
+# slice_cgroup_path SLICE: the slice's path under /sys/fs/cgroup, splitting
+# nested slices on "-" the way systemd does ("prod-lantern.slice" ->
+# "prod.slice/prod-lantern.slice"). Mirrors internal/hostinfo.SlicePath.
+slice_cgroup_path() {
+	local slice="$1" name parts=() dirs=() i joined=""
+	name="${slice%.slice}"
+	[[ "$name" == "$slice" || -z "$name" || "$name" == "-" ]] && {
+		echo "$slice"
+		return 0
+	}
+	IFS='-' read -ra parts <<<"$name"
+	for ((i = 0; i < ${#parts[@]}; i++)); do
+		joined="$(
+			IFS='-'
+			echo "${parts[*]:0:i+1}"
+		)"
+		dirs+=("$joined.slice")
+	done
+	local IFS=/
+	echo "${dirs[*]}"
+}
+
 # other_memory_min SLICE: protection promised to every top-level cgroup
 # except Lantern's own slice.
 other_memory_min() {
@@ -257,6 +279,7 @@ resolve_config() {
 	RV[MEMORY_MAX]="$(systemd_bytes "$max")"
 	RV[RUN_DIR]="$(dirname "${RV[SOCKET]}")"
 	RV[MOUNT_UNIT]="$(systemd-escape -p --suffix=mount "${RV[DATA_DIR]}" 2>/dev/null || echo "")"
+	RV[SLICE_CGROUP_PATH]="$(slice_cgroup_path "${RV[SLICE]}")"
 
 	# Static script-level values.
 	RV[BINDIR]="$LANTERN_BINDIR"
@@ -314,11 +337,17 @@ _resolve_credential_mode() {
 	esac
 }
 
-# Writable paths for ProtectSystem=strict. "-" tolerates a missing path so a
-# typo in one optional directory doesn't stop the daemon from starting.
+# Writable paths. "-" tolerates a missing path so a typo in one optional
+# directory (or, for the cgroup path, a slice not created yet: no jobs
+# running) doesn't stop the daemon from starting. Most of these carve
+# exceptions out of ProtectSystem=strict; the cgroup path carves one out of
+# ProtectControlGroups=yes's blanket read-only mount instead (ADR-013), and
+# is scoped to exactly lantern.slice's own directory, never the rest of
+# /sys/fs/cgroup.
 _resolve_rw_paths() {
 	local p paths=() seen=" "
-	for p in "${RV[DATA_DIR]}" "${RV[RUN_DIR]}" "${RV[CRED_DIR]}" "$(dirname "${RV[STATE_DB]}")"; do
+	for p in "${RV[DATA_DIR]}" "${RV[RUN_DIR]}" "${RV[CRED_DIR]}" "$(dirname "${RV[STATE_DB]}")" \
+		"/sys/fs/cgroup/${RV[SLICE_CGROUP_PATH]}"; do
 		[[ "$seen" == *" $p "* ]] && continue
 		seen+="$p "
 		paths+=("-$p")

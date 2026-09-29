@@ -184,12 +184,17 @@ export async function mount(root, ctx) {
       : h('div.card.state',
         h('h2.title-md', { text: 'No runs yet' }),
         h('p', { text: repo.spec?.suspend ? 'This repository is paused. Resume it to accept jobs.' : 'Push a commit or re-run a workflow on GitHub to see the first job land here.' }));
+    const warmMin = repo.spec?.warmPool?.min || 0;
     return h('div.split', table,
       h('div.stack',
         h('div.fcard.f-sage.mid',
           h('span.caption.soft', { text: 'Warm cache' }),
           h('span.big.num', { text: cacheOn ? (cacheBytes !== null ? bytes(cacheBytes, 0) : 'On') : 'Off' }),
-          h('span.body-sm.soft', { text: cacheOn ? 'Repeat runs skip Docker layer rebuilds and package downloads.' : 'Every job starts cold.' }))));
+          h('span.body-sm.soft', { text: cacheOn ? 'Repeat runs skip Docker layer rebuilds and package downloads.' : 'Every job starts cold.' })),
+        warmMin > 0 ? h('div.fcard.f-teal.mid',
+          h('span.caption.soft', { text: 'Warm pool' }),
+          h('span.big.num', { text: `${repo.status?.warmPoolSize ?? 0} of ${warmMin} idle` }),
+          h('span.body-sm.soft', { text: `${repo.status?.warmPoolHits ?? 0} job${repo.status?.warmPoolHits === 1 ? '' : 's'} started instantly from the pool.` })) : null));
   }
 
   function jobsPanel() {
@@ -327,6 +332,7 @@ export async function mount(root, ctx) {
       h('dt', { text: 'Profile' }), h('dd', { text: s.profile || 'default' }),
       h('dt', { text: 'At most in parallel' }), h('dd', { text: s.maxConcurrentJobs ? String(s.maxConcurrentJobs) : 'Daemon default' }),
       h('dt', { text: 'Warm cache' }), h('dd', { text: cacheOn ? `On${s.cache?.maxBytes ? ` · up to ${s.cache.maxBytes}` : ''}` : 'Off' }),
+      h('dt', { text: 'Warm pool' }), h('dd', { text: s.warmPool?.min ? `${s.warmPool.min} idle · ttl ${s.warmPool.ttl || '15m'}` : 'Off' }),
       h('dt', { text: 'Fork pull requests' }), h('dd', { text: s.forkPolicy || 'deny' }),
       h('dt', { text: 'Handled elsewhere' }), h('dd', { text: (s.ignoreJobs || []).join(', ') || 'None' }),
       h('dt', { text: 'Created' }), h('dd', { text: repo.metadata?.creationTimestamp ? clock(repo.metadata.creationTimestamp) : '—' }));

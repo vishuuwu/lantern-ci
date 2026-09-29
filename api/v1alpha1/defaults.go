@@ -8,6 +8,7 @@ const (
 	DefaultCutoverVar     = "LANTERN_RUNNER"
 	DefaultGitHubURL      = "https://github.com"
 	DefaultCanaryTimeout  = "30m"
+	DefaultWarmPoolTTL    = "15m"
 	DefaultForkPolicy     = ForkPolicyDeny
 	DefaultCanaryMode     = CanaryPassive
 	DefaultNewJobs        = NewJobsAuto
@@ -75,5 +76,8 @@ func Default(r *Repository, d Defaults) {
 	}
 	if s.Jobs.NewJobs == "" {
 		s.Jobs.NewJobs = DefaultNewJobs
+	}
+	if s.WarmPool.Min > 0 && s.WarmPool.TTL == "" {
+		s.WarmPool.TTL = DefaultWarmPoolTTL
 	}
 }

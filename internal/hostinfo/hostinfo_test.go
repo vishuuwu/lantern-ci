@@ -109,6 +109,21 @@ func TestRealCPUCount(t *testing.T) {
 	require.Positive(t, n)
 }
 
+func TestMemAvailable(t *testing.T) {
+	v, err := newProbe(Options{}).MemAvailable()
+	require.NoError(t, err)
+	require.Equal(t, int64(20123456*1024), v)
+
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "proc"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "proc/meminfo"), []byte("MemTotal: 100 kB\n"), 0o644))
+	_, err = New(Options{Root: root}, discard()).MemAvailable()
+	require.ErrorContains(t, err, "no MemAvailable")
+
+	_, err = New(Options{Root: t.TempDir()}, discard()).MemAvailable()
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestPSI(t *testing.T) {
 	psi, err := newProbe(Options{}).PSI()
 	require.NoError(t, err)

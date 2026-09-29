@@ -52,6 +52,11 @@ type RunnerSpec struct {
 	Lease     *Lease // warm cache, may be nil
 	Env       map[string]string
 	Labels    map[string]string // extra container labels
+	// IdleTimeout overrides Executor.Options.IdleTimeout for this runner
+	// alone (a runner that never reaches job-start is stopped after it).
+	// 0 = use the executor's configured default. Warm-pool runners
+	// (spec.warmPool) set this to their repository's warmPool.ttl.
+	IdleTimeout time.Duration
 }
 
 // RunnerHandle identifies a started runner container.
@@ -103,20 +108,30 @@ type Decision struct {
 	Reason   string // "", "memory budget", "disk 87% >= 85%", "memory pressure 31.2", ...
 }
 
-// BudgetSnapshot is exported on /v1/status and metrics.
+// BudgetSnapshot is exported on /v1/status and metrics. MemoryBudget is the
+// live admission ceiling (see MemoryCeiling): the floor, or higher while
+// elastic growth is active.
 type BudgetSnapshot struct {
-	MemoryBudget   int64          `json:"memoryBudget"`
-	MemoryReserved int64          `json:"memoryReserved"`
-	MemoryInUse    int64          `json:"memoryInUse,omitempty"`
-	Runners        int            `json:"runners"`
-	MaxRunners     int            `json:"maxRunners"`
-	DiskUsedPct    float64        `json:"diskUsedPct"`
-	DiskFreeBytes  int64          `json:"diskFreeBytes"`
-	InodesFreePct  float64        `json:"inodesFreePct"`
-	PSI            PSI            `json:"psi"`
-	LastDenial     string         `json:"lastDenial,omitempty"`
-	LastDenialAt   time.Time      `json:"lastDenialAt"`
-	PerRepo        map[string]int `json:"perRepo,omitempty"` // runners per repo
+	MemoryBudget int64 `json:"memoryBudget"`
+	// MemoryFloor is the static admission floor (the old fixed-budget
+	// formula): CI is always entitled to at least this much.
+	MemoryFloor int64 `json:"memoryFloor"`
+	// MemoryCeiling is the current elastic ceiling; equals MemoryFloor when
+	// elastic growth is off or degraded (see docs/operations.md).
+	MemoryCeiling int64 `json:"memoryCeiling"`
+	// MemoryCeilingMax is the configured absolute cap on MemoryCeiling.
+	MemoryCeilingMax int64          `json:"memoryCeilingMax"`
+	MemoryReserved   int64          `json:"memoryReserved"`
+	MemoryInUse      int64          `json:"memoryInUse,omitempty"`
+	Runners          int            `json:"runners"`
+	MaxRunners       int            `json:"maxRunners"`
+	DiskUsedPct      float64        `json:"diskUsedPct"`
+	DiskFreeBytes    int64          `json:"diskFreeBytes"`
+	InodesFreePct    float64        `json:"inodesFreePct"`
+	PSI              PSI            `json:"psi"`
+	LastDenial       string         `json:"lastDenial,omitempty"`
+	LastDenialAt     time.Time      `json:"lastDenialAt"`
+	PerRepo          map[string]int `json:"perRepo,omitempty"` // runners per repo
 }
 
 // PSI is /proc/pressure avg10 "some" percentages.

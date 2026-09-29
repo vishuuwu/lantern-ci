@@ -261,12 +261,16 @@ func (e *Executor) sweep(ctx context.Context) error {
 		}
 		e.sampleMemory(c.ID)
 		timeout, _ := strconv.ParseInt(c.Labels[LabelTimeout], 10, 64)
+		idle := e.opts.IdleTimeout
+		if secs, err := strconv.ParseInt(c.Labels[LabelIdleTimeout], 10, 64); err == nil && secs > 0 {
+			idle = time.Duration(secs) * time.Second
+		}
 		ph, err := readPhases(filepath.Join(e.jobDir(h.ID), metaDir, phaseFile))
 		if err != nil {
 			e.logger.Warn("read runner phase file", "runner", h.ID, "err", err)
 			continue
 		}
-		reason := overdue(now, h.StartedAt, time.Duration(timeout)*time.Second, e.opts.IdleTimeout, ph)
+		reason := overdue(now, h.StartedAt, time.Duration(timeout)*time.Second, idle, ph)
 		if reason == "" || !e.markStopping(h.ID) {
 			continue
 		}

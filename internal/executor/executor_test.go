@@ -310,6 +310,25 @@ func TestStartVariants(t *testing.T) {
 		require.Equal(t, "21600", c.cfg.Labels[LabelTimeout], "falls back to MaxJobDuration")
 	})
 
+	t.Run("idle timeout override labelled when set", func(t *testing.T) {
+		h := newHarness(t, nil)
+		spec := testSpec("lnt-demo-00000005")
+		spec.IdleTimeout = 90 * time.Second
+		_, err := h.e.Start(context.Background(), spec)
+		require.NoError(t, err)
+		c := h.docker.container(spec.ID)
+		require.Equal(t, "90", c.cfg.Labels[LabelIdleTimeout])
+	})
+
+	t.Run("idle timeout override absent when unset", func(t *testing.T) {
+		h := newHarness(t, nil)
+		spec := testSpec("lnt-demo-00000006")
+		_, err := h.e.Start(context.Background(), spec)
+		require.NoError(t, err)
+		c := h.docker.container(spec.ID)
+		require.NotContains(t, c.cfg.Labels, LabelIdleTimeout)
+	})
+
 	t.Run("quota unsupported is skipped", func(t *testing.T) {
 		h := newHarness(t, nil)
 		h.quota.supported = false
@@ -598,6 +617,40 @@ func TestWatchdogStopsOverdueRunners(t *testing.T) {
 	// Stopped runners are not running any more, so nothing else happens.
 	require.NoError(t, h.e.sweep(ctx))
 	require.Len(t, h.docker.stops, 2)
+}
+
+// TestWatchdogPerRunnerIdleTimeoutOverride verifies a warm-pool-style
+// RunnerSpec.IdleTimeout is honoured per container instead of the daemon's
+// global Options.IdleTimeout, and that a runner without an override still
+// uses the global default (min=0 / no-warm-pool regression guard).
+func TestWatchdogPerRunnerIdleTimeoutOverride(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, nil) // global IdleTimeout 15m
+	now := h.clock.Now()
+
+	short := testSpec("lnt-demo-000000d1")
+	short.IdleTimeout = 2 * time.Minute
+	_, err := h.e.Start(ctx, short)
+	require.NoError(t, err)
+	writePhase(t, h, short.ID, fmt.Sprintf("%d boot\n", now.Unix()))
+
+	normal := testSpec("lnt-demo-000000d2")
+	_, err = h.e.Start(ctx, normal)
+	require.NoError(t, err)
+	writePhase(t, h, normal.ID, fmt.Sprintf("%d boot\n", now.Unix()))
+
+	// Past the 2m override but well under the 15m global default: only the
+	// overridden runner is reaped.
+	h.clock.Advance(3 * time.Minute)
+	require.NoError(t, h.e.sweep(ctx))
+	require.Equal(t, []string{h.docker.container(short.ID).id}, h.docker.stops)
+	require.Equal(t, ReasonIdleTimeout, readStopReason(filepath.Join(h.jobs, short.ID)))
+
+	// Past the global default too.
+	h.clock.Advance(13 * time.Minute)
+	require.NoError(t, h.e.sweep(ctx))
+	require.Len(t, h.docker.stops, 2)
+	require.Equal(t, ReasonIdleTimeout, readStopReason(filepath.Join(h.jobs, normal.ID)))
 }
 
 func TestWatchdogLoopUsesClock(t *testing.T) {

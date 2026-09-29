@@ -125,6 +125,15 @@ func TestRenderDescribe(t *testing.T) {
 	buf.Reset()
 	renderDescribe(&buf, minimal, nil, nil, testNow)
 	golden(t, "describe-minimal", buf.Bytes())
+
+	warm := fixtureRepo()
+	warm.Metadata.Name, warm.Spec.GitHub = "warmed", "acme/warmed"
+	warm.Spec.WarmPool = v1alpha1.WarmPoolSpec{Min: 2, TTL: "10m"}
+	warm.Status.WarmPoolSize = 2
+	warm.Status.WarmPoolHits = 7
+	buf.Reset()
+	renderDescribe(&buf, warm, nil, nil, testNow)
+	golden(t, "describe-warmpool", buf.Bytes())
 }
 
 func TestRenderPreflightRunnersEvents(t *testing.T) {
@@ -152,7 +161,8 @@ func TestRenderStatus(t *testing.T) {
 			DockerRuntimes: []string{"runc", "sysbox-runc"}, DataDirFS: "xfs", XFSProjectQuota: true, KernelVersion: "6.8.0",
 		},
 		Budget: core.BudgetSnapshot{
-			MemoryBudget: 10 << 30, MemoryReserved: 4 << 30, Runners: 3, MaxRunners: 64,
+			MemoryBudget: 13 << 30, MemoryFloor: 10 << 30, MemoryCeiling: 13 << 30, MemoryCeilingMax: 20 << 30,
+			MemoryReserved: 4 << 30, Runners: 3, MaxRunners: 64,
 			DiskUsedPct: 55, DiskFreeBytes: 80 << 30, InodesFreePct: 97,
 			PSI:        core.PSI{CPU: 12.5, Memory: 0.4, IO: 3},
 			LastDenial: "memory budget", LastDenialAt: *ago(2 * time.Minute),

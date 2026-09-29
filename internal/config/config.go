@@ -60,6 +60,18 @@ type Resources struct {
 	MemoryBudget string `json:"memoryBudget,omitempty"`
 	// MemoryMax is the hard slice cap. "" = MemoryBudget * 1.2.
 	MemoryMax string `json:"memoryMax,omitempty"`
+	// MemorySafetyMargin is kept free on the host before CI's elastic
+	// memory ceiling (above MemoryBudget, the floor) is allowed to grow
+	// further. "" = 2Gi.
+	MemorySafetyMargin string `json:"memorySafetyMargin,omitempty"`
+	// MemoryMaxCeiling absolute-caps the elastic ceiling regardless of how
+	// much host memory is free, so an idle host never lets CI balloon
+	// unbounded. "" = MemoryBudget * 2.
+	MemoryMaxCeiling string `json:"memoryMaxCeiling,omitempty"`
+	// MemoryCeilingInterval is how often the elastic ceiling is recomputed
+	// from live free memory and, if it moved enough, written to the
+	// slice's cgroup. "" = 4s.
+	MemoryCeilingInterval Duration `json:"memoryCeilingInterval,omitempty"`
 	// IOWeight for the slice. Default 25.
 	IOWeight int `json:"ioWeight,omitempty"`
 	// PSI thresholds (avg10, percent "some") above which admission pauses.
@@ -157,6 +169,9 @@ type RepoDefaults struct {
 	MaxConcurrentJobs int      `json:"maxConcurrentJobs,omitempty"` // default 8
 	Profile           string   `json:"profile,omitempty"`           // default "default"
 	PreflightInterval Duration `json:"preflightInterval,omitempty"` // default 6h
+	// WarmPoolMax caps spec.warmPool.min for every repository, so a
+	// misconfigured repo cannot request an unbounded idle pool. Default 3.
+	WarmPoolMax int `json:"warmPoolMax,omitempty"`
 }
 
 // Duration marshals as a Go duration string ("15m").

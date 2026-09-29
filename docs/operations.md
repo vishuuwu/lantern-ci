@@ -123,7 +123,7 @@ Start from `lanternctl status`: it shows reserved memory against the budget, run
 
 | Symptom | Knob (`lantern.yaml`) | Notes |
 |---|---|---|
-| Jobs wait with "memory budget" while the host has free RAM | `resources.memoryBudget` (and `memoryMax`) | The budget is the sum of **reservations**, not usage. Raise it gradually and watch PSI. |
+| Jobs wait with "memory budget" while the host has free RAM | `resources.memoryBudget` (the floor), or check the elastic ceiling below | The budget is the sum of **reservations**, not usage. Raise the floor gradually and watch PSI. If the ceiling should already be covering this, check `lanternctl status`'s `Budget.Ceiling` and the daemon log for "cannot adjust slice limits live". |
 | Jobs wait with "memory pressure N" | `resources.maxMemoryPressure`, or lower the budget | Pressure means the host really is short of memory; don't just raise the threshold. |
 | Jobs OOM-killed | `resources.memoryMax`, or a `profiles.*.memoryLimit` that fences jobs below it | `lanternctl describe` shows the OOM events with the job's peak; `status.memoryReserve` is the learned reservation, based on resident memory (page cache excluded) and never above 60% of the budget (ADR-012). |
 | Jobs slow while the host is busy | expected: `resources.cpuWeight` (25) makes CI yield | Raise the weight only if CI may compete with production. |
@@ -132,6 +132,12 @@ Start from `lanternctl status`: it shows reserved memory against the budget, run
 | One repository starves others | `spec.maxConcurrentJobs` | Queues are FIFO per repository and round-robin across repositories. |
 
 After changing `resources.*`, run `sudo lantern install && sudo lantern restart`. `install` re-renders the slice, and running jobs are not disturbed.
+
+### Elastic memory ceiling (ADR-013)
+
+CI may use more than `resources.memoryBudget` (the floor) when the host has memory truly idle, up to `resources.memoryMaxCeiling` (default: the floor doubled). lanternd recomputes this ceiling every `resources.memoryCeilingInterval` (default 4s) from `/proc/meminfo`'s `MemAvailable` minus `resources.memorySafetyMargin` (default 2Gi), and writes `memory.high`/`memory.max` straight to `lantern.slice`'s live cgroup — so already-running jobs are squeezed by reclaim, not killed, within one interval of another service needing that memory back. `lanternctl status` shows the floor, the current ceiling and the configured max on the `Elastic Ceiling` line; the ceiling equals the floor whenever growth is off or unavailable.
+
+This needs `lanternd.service` to hold `CAP_SYS_RESOURCE` and a `ReadWritePaths` entry for `lantern.slice`'s own cgroup directory (both rendered by `lantern install`/`upgrade`; see the unit's comments). If the daemon was started before that grant — an older install not yet upgraded, or a distro that blocks the capability — the first live write fails, the daemon logs "cannot adjust slice limits live; falling back to the static floor as the ceiling" once, and the ceiling stays pinned at the floor: exactly today's behavior, never a crash. Re-run `sudo lantern install` to pick up the grant, then `sudo lantern restart`.
 
 To grow the loop-image volume:
 
@@ -148,7 +154,8 @@ In `lanternctl status`:
 | Field | Meaning |
 |---|---|
 | `Runtime` | `sysbox` is the goal; `privileged` means sysbox is missing (see [security.md](security.md)). |
-| `Budget.Memory` | reserved against budget. A full bar with an idle host means the reservations in the profiles are too high. |
+| `Budget.Memory` | reserved against the live ceiling. A full bar with an idle host means the reservations in the profiles are too high. |
+| `Budget.Elastic Ceiling` | floor / current ceiling / configured max (see [Elastic memory ceiling](#elastic-memory-ceiling-adr-013)); "now" equals the floor when growth is off or unavailable. |
 | `Pressure (avg10)` | PSI "some" percentages; admission pauses above the thresholds. |
 | `Last Denial` | why the most recent job had to wait. |
 | `Breakers` | repositories paused by infrastructure failures, with the retry time and last reason. |

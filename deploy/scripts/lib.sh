@@ -390,7 +390,10 @@ lantern_defaults() {
 	: "${LANTERN_DOCKER_GROUP:=docker}"
 	: "${LANTERN_SERVICE_TYPE:=exec}"
 	: "${LANTERN_DAEMON_MEMORY_MAX:=1G}"
-	: "${LANTERN_DAEMON_CAPS:=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_ADMIN}"
+	# CAP_SYS_RESOURCE lets the daemon write memory.high/memory.max on its
+	# own slice's cgroup (ADR-013); ReadWritePaths carves out only that one
+	# directory from ProtectControlGroups's blanket read-only mount.
+	: "${LANTERN_DAEMON_CAPS:=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_ADMIN CAP_SYS_RESOURCE}"
 	: "${LANTERN_SLICE_TASKS_MAX:=65536}"
 	: "${LANTERN_OOMD_PRESSURE_LIMIT:=60%}"
 	: "${LANTERN_RUNNER_IMAGE:=lantern-runner:local}"

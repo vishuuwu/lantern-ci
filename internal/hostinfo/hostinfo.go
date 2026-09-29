@@ -152,6 +152,32 @@ func (p *Probe) memTotal() (int64, error) {
 	return 0, errors.New("meminfo has no MemTotal")
 }
 
+// MemAvailable reads /proc/meminfo's MemAvailable estimate: the memory that
+// can be given to a new workload without swapping, including reclaimable
+// caches. The elastic memory ceiling is computed from it.
+func (p *Probe) MemAvailable() (int64, error) {
+	f, err := os.Open(p.path("/proc/meminfo"))
+	if err != nil {
+		return 0, fmt.Errorf("read meminfo: %w", err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 2 && fields[0] == "MemAvailable:" {
+			kb, err := strconv.ParseInt(fields[1], 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("parse meminfo MemAvailable %q: %w", fields[1], err)
+			}
+			return kb * 1024, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, fmt.Errorf("read meminfo: %w", err)
+	}
+	return 0, errors.New("meminfo has no MemAvailable")
+}
+
 func affinityCPUCount() (int, error) {
 	var set unix.CPUSet
 	if err := unix.SchedGetaffinity(0, &set); err != nil {

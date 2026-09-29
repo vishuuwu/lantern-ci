@@ -42,6 +42,10 @@ const (
 	LabelLease   = "dev.lantern.lease"
 	LabelCreated = "dev.lantern.created"
 	LabelTimeout = "dev.lantern.timeout" // seconds; absent or 0 = none
+	// LabelIdleTimeout carries a per-runner override of Options.IdleTimeout
+	// (RunnerSpec.IdleTimeout), e.g. a warm-pool runner's spec.warmPool.ttl.
+	// Absent or 0 = use Options.IdleTimeout.
+	LabelIdleTimeout = "dev.lantern.idle-timeout"
 	// LabelInstance names the daemon that owns the container; absent means
 	// DefaultInstance (containers created before the label existed).
 	LabelInstance = "dev.lantern.instance"

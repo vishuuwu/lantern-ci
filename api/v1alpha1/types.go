@@ -88,6 +88,27 @@ type RepositorySpec struct {
 	// Jobs selects which Lantern-compatible jobs this repository accepts.
 	// Empty (no Run, no Known) accepts every job offered, as before.
 	Jobs JobsSpec `json:"jobs,omitempty"`
+	// WarmPool keeps idle, pre-registered runners ready so a job can start
+	// instantly instead of paying the cold-start cost. Default: disabled
+	// (today's behaviour).
+	WarmPool WarmPoolSpec `json:"warmPool,omitempty"`
+}
+
+// WarmPoolSpec configures a pool of idle runners kept ready for this
+// repository. A warm runner is registered and waiting before any job is
+// queued; once GitHub assigns it a job it behaves exactly like any other
+// runner (ephemeral, one job, then replaced), and the pool tops itself back
+// up. It is strictly bounded: min is clamped to the daemon's
+// defaults.warmPoolMax, and a warm runner that never gets a job is torn
+// down after ttl (like any runner that never reaches job-start).
+type WarmPoolSpec struct {
+	// Min is the number of idle runners to keep ready. 0 (default) disables
+	// the pool: no runners start until GitHub assigns a job, as before.
+	Min int `json:"min,omitempty"`
+	// TTL bounds how long an idle warm runner may sit before it is stopped
+	// and replaced (e.g. after an image update or to avoid stale
+	// registrations). "" = 15m when Min > 0.
+	TTL string `json:"ttl,omitempty"`
 }
 
 // NewJobsPolicy decides jobs that were not known when the selection in
@@ -151,6 +172,12 @@ type RepositoryStatus struct {
 	Jobs           []JobInfo  `json:"jobs,omitempty"`
 	NewJobs        []string   `json:"newJobs,omitempty"`
 	MemoryReserve  int64      `json:"memoryReserve,omitempty"`
+	// WarmPoolSize is the number of idle warm-pool runners currently held
+	// ready (<= spec.warmPool.min).
+	WarmPoolSize int `json:"warmPoolSize,omitempty"`
+	// WarmPoolHits counts jobs that started instantly on an already-idle
+	// warm-pool runner instead of paying a cold start.
+	WarmPoolHits int64 `json:"warmPoolHits,omitempty"`
 }
 
 // Job classes reported in JobInfo.Class.

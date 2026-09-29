@@ -19,6 +19,8 @@ import (
 )
 
 var _ admission.SliceMemoryProber = (*hostinfo.Probe)(nil)
+var _ admission.MemAvailableProber = (*hostinfo.Probe)(nil)
+var _ admission.SliceLimiter = (*hostinfo.SliceLimiter)(nil)
 
 const (
 	defaultDataDir = "/var/lib/lantern"
@@ -107,29 +109,38 @@ func (d dockerInfo) DockerInfo(ctx context.Context) ([]string, string, error) {
 // resolvedSummary is the stable JSON contract consumed by deploy scripts
 // (deploy/scripts/render.sh). Add fields; never rename them.
 type resolvedSummary struct {
-	Slice        string   `json:"slice"`
-	CPUs         string   `json:"cpus"`
-	CPUCount     int      `json:"cpuCount"`
-	CPUWeight    int      `json:"cpuWeight"`
-	IOWeight     int      `json:"ioWeight"`
-	MemoryBudget int64    `json:"memoryBudget"`
-	MemoryMax    int64    `json:"memoryMax"`
-	MaxRunners   int      `json:"maxRunners"`
-	DataDir      string   `json:"dataDir"`
-	StateDB      string   `json:"stateDB"`
-	Socket       string   `json:"socket"`
-	MetricsAddr  string   `json:"metricsAddr"`
-	Credentials  string   `json:"credentialsDir"`
-	ReposDir     string   `json:"reposDir"`
-	Image        string   `json:"image"`
-	Runtime      string   `json:"runtime"`
-	Network      string   `json:"network"`
-	Quota        string   `json:"quota"`
-	Profiles     []string `json:"profiles"`
-	Warnings     []string `json:"warnings"`
-	ConsoleAddr  string   `json:"consoleAddr"`    // "" = disabled
-	ConsoleKey   string   `json:"consoleKeyFile"` // path, never the key
-	Instance     string   `json:"instance"`
+	Slice        string `json:"slice"`
+	CPUs         string `json:"cpus"`
+	CPUCount     int    `json:"cpuCount"`
+	CPUWeight    int    `json:"cpuWeight"`
+	IOWeight     int    `json:"ioWeight"`
+	MemoryBudget int64  `json:"memoryBudget"`
+	MemoryMax    int64  `json:"memoryMax"`
+	// MemorySafetyMargin, MemoryMaxCeiling and MemoryCeilingIntervalSeconds
+	// are the elastic-ceiling settings above MemoryBudget (ADR-013).
+	MemorySafetyMargin           int64   `json:"memorySafetyMargin"`
+	MemoryMaxCeiling             int64   `json:"memoryMaxCeiling"`
+	MemoryCeilingIntervalSeconds float64 `json:"memoryCeilingIntervalSeconds"`
+	// SliceCgroupPath is Slice's path under /sys/fs/cgroup (nested slices
+	// split on "-"), used by render.sh to grant ReadWritePaths for exactly
+	// that one directory.
+	SliceCgroupPath string   `json:"sliceCgroupPath"`
+	MaxRunners      int      `json:"maxRunners"`
+	DataDir         string   `json:"dataDir"`
+	StateDB         string   `json:"stateDB"`
+	Socket          string   `json:"socket"`
+	MetricsAddr     string   `json:"metricsAddr"`
+	Credentials     string   `json:"credentialsDir"`
+	ReposDir        string   `json:"reposDir"`
+	Image           string   `json:"image"`
+	Runtime         string   `json:"runtime"`
+	Network         string   `json:"network"`
+	Quota           string   `json:"quota"`
+	Profiles        []string `json:"profiles"`
+	Warnings        []string `json:"warnings"`
+	ConsoleAddr     string   `json:"consoleAddr"`    // "" = disabled
+	ConsoleKey      string   `json:"consoleKeyFile"` // path, never the key
+	Instance        string   `json:"instance"`
 }
 
 func summarize(r resolved) resolvedSummary {
@@ -138,8 +149,11 @@ func summarize(r resolved) resolvedSummary {
 		Slice: c.Resources.Slice, CPUs: c.Resources.CPUs, CPUCount: c.Resources.CPUCount,
 		CPUWeight: c.Resources.CPUWeight, IOWeight: c.Resources.IOWeight,
 		MemoryBudget: c.Resources.MemoryBudget, MemoryMax: c.Resources.MemoryMax,
-		MaxRunners: c.Resources.MaxRunners,
-		DataDir:    c.DataDir, StateDB: c.StateDB, Socket: c.Socket, MetricsAddr: c.MetricsAddr,
+		MemorySafetyMargin: c.Resources.MemorySafetyMargin, MemoryMaxCeiling: c.Resources.MemoryMaxCeiling,
+		MemoryCeilingIntervalSeconds: c.Resources.MemoryCeilingInterval.Seconds(),
+		SliceCgroupPath:              hostinfo.SlicePath(c.Resources.Slice),
+		MaxRunners:                   c.Resources.MaxRunners,
+		DataDir:                      c.DataDir, StateDB: c.StateDB, Socket: c.Socket, MetricsAddr: c.MetricsAddr,
 		Credentials: c.CredentialsDir, ReposDir: c.ReposDir,
 		Image: c.Runner.Image, Runtime: c.Runner.Runtime, Network: c.Runner.Network,
 		Quota: c.Disk.Quota, Warnings: r.warnings,
@@ -166,8 +180,10 @@ func printResolved(w io.Writer, r resolved, asJSON bool) error {
 		{"slice", s.Slice},
 		{"cpus", fmt.Sprintf("%s (%d)", s.CPUs, s.CPUCount)},
 		{"cpu weight", fmt.Sprint(s.CPUWeight)},
-		{"memory budget", config.FormatBytes(s.MemoryBudget)},
+		{"memory budget (floor)", config.FormatBytes(s.MemoryBudget)},
 		{"memory max", config.FormatBytes(s.MemoryMax)},
+		{"elastic ceiling max", config.FormatBytes(s.MemoryMaxCeiling)},
+		{"elastic safety margin", config.FormatBytes(s.MemorySafetyMargin)},
 		{"max runners", fmt.Sprint(s.MaxRunners)},
 		{"data dir", s.DataDir},
 		{"socket", s.Socket},

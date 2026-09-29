@@ -233,6 +233,9 @@ func (e *Executor) containerConfig(spec core.RunnerSpec, runtime, cgroupParent s
 	if timeout > 0 {
 		labels[LabelTimeout] = strconv.FormatInt(int64(timeout/time.Second), 10)
 	}
+	if spec.IdleTimeout > 0 {
+		labels[LabelIdleTimeout] = strconv.FormatInt(int64(spec.IdleTimeout/time.Second), 10)
+	}
 
 	stopTimeout := int(e.opts.StopGrace.Round(time.Second) / time.Second)
 	cfg := &container.Config{

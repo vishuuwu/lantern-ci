@@ -15,8 +15,14 @@ CPUAccounting=yes
 CPUWeight=@@CPU_WEIGHT@@
 AllowedCPUs=@@CPUS@@
 
-# Memory: MemoryHigh equals the admission budget, so the kernel throttles and
-# reclaims CI before the hard cap. No swap: a swapping CI job stalls the host.
+# Memory: these are the starting values (the static floor) and also the
+# fallback lanternd uses if it cannot write cgroup limits live. Once running,
+# lanternd itself raises/lowers memory.high/memory.max on this slice's own
+# cgroup every few seconds within [floor, resources.memoryMaxCeiling] as host
+# memory frees up or is needed elsewhere (ADR-013); that live value is never
+# reflected back into this unit file. Never MemoryMin/MemoryLow here: CI must
+# always be the first thing reclaimed, not protected against it.
+# No swap: a swapping CI job stalls the host.
 MemoryAccounting=yes
 MemoryHigh=@@MEMORY_HIGH@@
 MemoryMax=@@MEMORY_MAX@@

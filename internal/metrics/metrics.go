@@ -22,6 +22,11 @@ type Metrics struct {
 	JobDuration *prometheus.HistogramVec
 	// QueueWait observes the time from queueing on GitHub to runner assignment.
 	QueueWait *prometheus.HistogramVec
+	// WarmPoolHits counts jobs that landed on an already-idle warm-pool
+	// runner instead of paying a cold start (spec.warmPool).
+	WarmPoolHits *prometheus.CounterVec
+	// WarmPoolSize is the idle warm-pool runners currently held ready.
+	WarmPoolSize *prometheus.GaugeVec
 }
 
 // New creates the collectors and registers them with reg. A nil reg creates
@@ -47,6 +52,14 @@ func New(reg prometheus.Registerer) *Metrics {
 			Help:    "Time from a job being queued on GitHub to a Lantern runner picking it up.",
 			Buckets: []float64{1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600},
 		}, []string{"repo"}),
+		WarmPoolHits: f.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "warm_pool_hits_total",
+			Help: "Jobs that started instantly on an already-idle spec.warmPool runner.",
+		}, []string{"repo"}),
+		WarmPoolSize: f.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: namespace, Name: "warm_pool_size",
+			Help: "Idle spec.warmPool runners currently held ready.",
+		}, []string{"repo"}),
 	}
 }
 
@@ -58,4 +71,6 @@ func (m *Metrics) ForgetRepo(repo string) {
 	m.JobsTotal.DeletePartialMatch(l)
 	m.JobDuration.DeletePartialMatch(l)
 	m.QueueWait.DeletePartialMatch(l)
+	m.WarmPoolHits.DeletePartialMatch(l)
+	m.WarmPoolSize.DeletePartialMatch(l)
 }

@@ -67,7 +67,8 @@ export async function mount(root, ctx) {
       h('div.fcard.f-ochre',
         h('span.caption.soft', { text: 'Memory reserved' }),
         h('span.big.num', gib(budget.memoryReserved), h('small', { text: ` / ${gib(budget.memoryBudget)} GiB` })),
-        meter(memPct, 'Memory reserved')),
+        meter(memPct, 'Memory reserved'),
+        h('span.body-sm.soft', { text: elasticCeilingText(budget) })),
       h('div.fcard.f-slate',
         h('span.caption.soft', { text: 'CI disk' }),
         h('span.big.num', { text: `${Math.round(budget.diskUsedPct || 0)}%` }),
@@ -134,6 +135,16 @@ function isRecent(t) {
 
 function shortReason(r) {
   return /memory/i.test(r) ? 'memory' : /disk/i.test(r) ? 'disk' : r;
+}
+
+// elasticCeilingText: the floor is always resources.memoryBudget; the
+// elastic ceiling (ADR-013) can grow above it on a host with free memory and
+// reverts within one recompute once that memory is needed elsewhere.
+function elasticCeilingText(budget) {
+  const floor = budget.memoryFloor ?? budget.memoryBudget;
+  const ceiling = budget.memoryCeiling ?? budget.memoryBudget;
+  if (!ceiling || ceiling <= floor) return `elastic ceiling: floor ${gib(floor)} GiB`;
+  return `elastic ceiling: ${gib(ceiling)} GiB (floor ${gib(floor)} GiB)`;
 }
 
 function meter(p, label) {

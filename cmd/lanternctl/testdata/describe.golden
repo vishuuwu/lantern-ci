@@ -15,6 +15,7 @@ Spec:
   Image:                 <daemon default>
   Fork Policy:           deny
   Cache:                 enabled, max leases <daemon default>, max size 40Gi
+  Warm Pool:             disabled
   Canary:                passive, timeout 30m
   Cutover Variable:      LANTERN_RUNNER
   Ignored Jobs:          deploy.yml:*

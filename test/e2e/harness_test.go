@@ -185,7 +185,7 @@ func (e *env) start() *instance {
 		DiskStopPercent: 97,
 		// PSI checks are off: the production workload on this host must
 		// not make the suite flaky.
-	}, probe, admission.Options{Registerer: reg, WakeInterval: time.Second}, log.With("component", "admission"))
+	}, probe, nil, admission.Options{Registerer: reg, WakeInterval: time.Second}, log.With("component", "admission"))
 	require.NoError(t, err)
 	brk, err := breaker.New(config.ResolvedBreaker{Threshold: e.cfg.BreakerThreshold, Backoff: e.cfg.BreakerBackoff},
 		breaker.Options{Registerer: reg}, log.With("component", "breaker"))

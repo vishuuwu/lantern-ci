@@ -43,13 +43,18 @@ LimitNOFILE=65536
 TasksMax=4096
 
 # Privileges: a dedicated user in the docker group. The extra capabilities
-# let it manage job directories written by container root (DAC/FOWNER/CHOWN)
-# and set XFS project quotas (SYS_ADMIN, required by quotactl).
+# let it manage job directories written by container root (DAC/FOWNER/CHOWN),
+# set XFS project quotas (SYS_ADMIN, required by quotactl), and adjust its
+# own CI slice's live memory.high/memory.max (SYS_RESOURCE; ADR-013).
 AmbientCapabilities=@@DAEMON_CAPS@@
 CapabilityBoundingSet=@@DAEMON_CAPS@@
 NoNewPrivileges=yes
 
-# Hardening.
+# Hardening. ReadWritePaths carves the data/state/credentials/run dirs out of
+# ProtectSystem=strict, and separately carves lantern.slice's own cgroup
+# directory (only that one) out of ProtectControlGroups's blanket read-only
+# mount, so lanternd can write live memory limits without disabling cgroup
+# protection for anything else (ADR-013).
 ProtectSystem=strict
 ReadWritePaths=@@RW_PATHS@@
 ProtectHome=yes

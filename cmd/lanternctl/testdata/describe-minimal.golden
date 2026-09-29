@@ -15,6 +15,7 @@ Spec:
   Image:                 <daemon default>
   Fork Policy:           <none>
   Cache:                 enabled, max leases <daemon default>, max size <daemon default>
+  Warm Pool:             disabled
   Canary:                passive
   Cutover Variable:      <none>
   Ignored Jobs:          <none>

@@ -434,3 +434,66 @@ func TestJobTimeout(t *testing.T) {
 	require.False(t, st.Open)
 	require.Equal(t, 0, st.Failures, "timeouts do not feed the breaker")
 }
+
+// applyWarmPool is apply plus spec.warmPool; a separate helper so the other
+// scenarios' Apply calls stay untouched.
+func (e *env) applyWarmPool(profile string, env map[string]string, warmPool v1alpha1.WarmPoolSpec) {
+	e.t.Helper()
+	require.NotNil(e.t, e.inst)
+	_, err := e.inst.ctrl.Apply(context.Background(), v1alpha1.Repository{
+		Metadata: v1alpha1.ObjectMeta{Name: e.repo},
+		Spec: v1alpha1.RepositorySpec{
+			GitHub:            "acme/" + e.repo,
+			CredentialRef:     credRef,
+			Labels:            []string{"self-hosted", "lantern-e2e-" + e.suffix},
+			Profile:           profile,
+			MaxConcurrentJobs: 4,
+			Image:             stubImage,
+			Env:               env,
+			Canary:            v1alpha1.CanarySpec{Mode: v1alpha1.CanaryOff},
+			WarmPool:          warmPool,
+		},
+	})
+	require.NoError(e.t, err)
+}
+
+// TestWarmPool: spec.warmPool.min starts an idle, registered runner before
+// any job is queued; a job enqueued afterwards lands on it without a new
+// container starting; the pool then tops itself back up.
+func TestWarmPool(t *testing.T) {
+	e := newEnv(t, envConfig{Profiles: defaultProfiles(), MemoryBudget: 1024 * mib})
+	e.start()
+	e.applyWarmPool("small", map[string]string{"E2E_SLEEP": "2"}, v1alpha1.WarmPoolSpec{Min: 1, TTL: "10m"})
+	e.waitRegistered()
+
+	// The warm runner starts on its own, before any job is queued.
+	id := e.waitJIT(1, time.Minute)[0]
+	e.waitRunning(id, 2*time.Minute)
+	eventually(t, 30*time.Second, "warm runner idle", func() (bool, string) {
+		r, ok := e.record(id)
+		return ok && r.State == "idle", fmt.Sprintf("record present=%v state=%s", ok, r.State)
+	})
+
+	c, err := e.docker.ContainerInspect(context.Background(), id)
+	require.NoError(t, err)
+	require.Equal(t, "600", c.Config.Labels[executor.LabelIdleTimeout], "the repository's warmPool.ttl reaches the container")
+
+	// A job is queued now; the already-running warm runner takes it.
+	e.gh.Enqueue(1)
+	e.waitPhase(id, "job-start", 2*time.Minute)
+	require.Len(t, e.gh.JITRunners(), 1, "no new container was started for the job")
+
+	rec := e.waitFinished(id, 3*time.Minute)
+	require.NotNil(t, rec.ExitCode)
+	require.Equal(t, 0, *rec.ExitCode)
+	require.False(t, rec.Infra)
+
+	// The pool tops itself back up with a fresh warm runner once the one
+	// that took the job is replaced.
+	e.waitJIT(2, time.Minute)
+
+	eventually(t, 30*time.Second, "warm-pool hit counted", func() (bool, string) {
+		v := e.metric("lantern_warm_pool_hits_total", map[string]string{"repo": e.repo})
+		return v == 1, fmt.Sprint(v)
+	})
+}
