@@ -663,7 +663,8 @@ cmd_install() {
 	fi
 
 	if ((firewall)); then
-		as_root systemctl enable --now "$EGRESS_UNIT"
+		as_root systemctl enable "$EGRESS_UNIT"
+		as_root systemctl reload-or-restart "$EGRESS_UNIT"
 	fi
 	if ((mirror)); then
 		as_root systemctl enable "$MIRROR_UNIT"
