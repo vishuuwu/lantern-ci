@@ -22,8 +22,12 @@ Type=exec
 ExecStartPre=-@@DOCKER@@ rm -f @@PIP_MIRROR_NAME@@
 ExecStartPre=@@DOCKER@@ network inspect @@NETWORK@@ --format "network {{.Name}} ok"
 # uid/gid 10002 is images/pip-mirror's fixed, documented non-root image
-# user; the bind-mounted server dir must be writable by it.
-ExecStartPre=/usr/bin/install -d -m 0755 -o 10002 -g 10002 @@DATA_DIR@@/pip-mirror
+# user; the bind-mounted server dir must be writable by it. install -o/-g
+# rejects a bare numeric id with no /etc/passwd entry on at least one
+# coreutils implementation (uutils), so ownership is a separate chown -- that
+# accepts a raw numeric uid:gid everywhere.
+ExecStartPre=/usr/bin/install -d -m 0755 @@DATA_DIR@@/pip-mirror
+ExecStartPre=/usr/bin/chown 10002:10002 @@DATA_DIR@@/pip-mirror
 ExecStart=@@DOCKER@@ run --rm --name @@PIP_MIRROR_NAME@@ \
   --network @@NETWORK@@ --mac-address @@PIP_MIRROR_MAC@@ \
   --label dev.lantern.component=pip-mirror \
