@@ -50,23 +50,29 @@ type Limits struct {
 	// MemoryCeilingInterval is how often the ceiling is recomputed and,
 	// if it moved enough, written live. <= 0 uses defaultElasticInterval.
 	MemoryCeilingInterval time.Duration
+	// MaxDeviceIOBusyPercent is the primary disk I/O gate (ADR-015): the
+	// live busy% of the whole block device backing DataDir. <= 0 disables
+	// it. MaxIOPressure (host-wide PSI) is used instead whenever the device
+	// cannot be resolved, or has no busy% sample yet.
+	MaxDeviceIOBusyPercent float64
 }
 
 // LimitsFrom extracts admission limits from a resolved configuration.
 func LimitsFrom(r config.Resolved) Limits {
 	return Limits{
-		MemoryBudget:          r.Resources.MemoryBudget,
-		MaxRunners:            r.Resources.MaxRunners,
-		DataDir:               r.DataDir,
-		DiskStopPercent:       float64(r.Disk.StopAtPercent),
-		DiskMinFree:           r.Disk.MinFree,
-		MinFreeInodesPercent:  float64(r.Disk.MinFreeInodesPercent),
-		MaxMemoryPressure:     r.Resources.MaxMemoryPressure,
-		MaxIOPressure:         r.Resources.MaxIOPressure,
-		MaxCPUPressure:        r.Resources.MaxCPUPressure,
-		MemorySafetyMargin:    r.Resources.MemorySafetyMargin,
-		MemoryMaxCeiling:      r.Resources.MemoryMaxCeiling,
-		MemoryCeilingInterval: r.Resources.MemoryCeilingInterval,
+		MemoryBudget:           r.Resources.MemoryBudget,
+		MaxRunners:             r.Resources.MaxRunners,
+		DataDir:                r.DataDir,
+		DiskStopPercent:        float64(r.Disk.StopAtPercent),
+		DiskMinFree:            r.Disk.MinFree,
+		MinFreeInodesPercent:   float64(r.Disk.MinFreeInodesPercent),
+		MaxMemoryPressure:      r.Resources.MaxMemoryPressure,
+		MaxIOPressure:          r.Resources.MaxIOPressure,
+		MaxCPUPressure:         r.Resources.MaxCPUPressure,
+		MaxDeviceIOBusyPercent: r.Resources.MaxDeviceIOBusyPercent,
+		MemorySafetyMargin:     r.Resources.MemorySafetyMargin,
+		MemoryMaxCeiling:       r.Resources.MemoryMaxCeiling,
+		MemoryCeilingInterval:  r.Resources.MemoryCeilingInterval,
 	}
 }
 
@@ -81,6 +87,12 @@ type Options struct {
 	// WakeInterval is how often Run fires Changed while repos wait, so
 	// recovery from disk or pressure is noticed. Default 5s.
 	WakeInterval time.Duration
+	// StarvationBound bounds how long a request may be held back by the
+	// best-fit ordering check (ADR-016) in favor of smaller pending
+	// requests: once a repo has been continuously waiting this long, it is
+	// admitted on its next fit regardless of what else is waiting. Default
+	// 3m.
+	StarvationBound time.Duration
 }
 
 // Admitter implements core.Admitter. It is safe for concurrent use.
@@ -104,6 +116,15 @@ type Admitter struct {
 	diskFailed bool
 	memFailed  bool
 
+	// device is the whole block device resolved to back DataDir ("" = could
+	// not be resolved, or the probe has no DeviceResolver capability); see
+	// ADR-015. Resolved once in New and re-resolved on every Run tick, both
+	// under probeMu so TryAcquire's readDeviceIO sees a consistent value.
+	device           string
+	dev              deviceReading
+	deviceIOFailed   bool
+	deviceResolveErr bool
+
 	// ceilingMu guards the live elastic ceiling, updated by tickElastic and
 	// read by every TryAcquire/Snapshot. Kept separate from mu (ticket
 	// state) so a slow cgroup write never blocks admission decisions.
@@ -116,9 +137,21 @@ type Admitter struct {
 	reserved     int64
 	runners      map[string]int   // per repo
 	repoMemory   map[string]int64 // per repo
-	waiting      map[string]time.Time
+	waiting      map[string]waitState
 	lastDenial   string
 	lastDenialAt time.Time
+}
+
+// waitState is the bookkeeping TryAcquire keeps for a repo currently being
+// denied. lastDenied ages out of the waiting set (pruneWaitingLocked,
+// WaitWindow); since is the start of its current continuous denial streak,
+// reset only when the repo is admitted, and drives the anti-starvation
+// aging bound (ADR-016). memory is the size it was last denied at, used by
+// the fair-share waste-fix and the best-fit ordering check.
+type waitState struct {
+	lastDenied time.Time
+	since      time.Time
+	memory     int64
 }
 
 var _ core.Admitter = (*Admitter)(nil)
@@ -143,12 +176,39 @@ type memReading struct {
 	err  error
 }
 
+// deviceReading is the cached result of the device I/O busy% probe. err is
+// set both when the device is unresolved (no DeviceResolver capability, or
+// resolution failed) and on transient read failures; either way the caller
+// falls back to host-wide IO PSI. The first sample after a device is
+// (re)resolved reads as a real 0%, same as hostinfo.Probe.DeviceIOBusyPercent
+// itself (nothing to diff against yet) — a one-tick startup blip, not a
+// correctness issue: it just means that one tick admits on PSI-equivalent
+// terms, exactly as if the device stayed unresolved for it.
+type deviceReading struct {
+	at      time.Time
+	name    string
+	busyPct float64
+	err     error
+}
+
 // SliceMemoryProber is an optional HostProbe capability (internal/hostinfo).
 type SliceMemoryProber interface {
 	SliceMemoryUsage() (int64, error)
 }
 
 var errNoSliceProbe = errors.New("host probe cannot read slice memory")
+
+// DeviceResolver is an optional HostProbe capability (internal/hostinfo)
+// resolving the whole block device backing a data directory (ADR-015).
+type DeviceResolver interface {
+	ResolveDataDevice(dataDir string) (string, error)
+}
+
+// DeviceIOProber is an optional HostProbe capability (internal/hostinfo)
+// reporting a resolved device's live I/O busy percentage.
+type DeviceIOProber interface {
+	DeviceIOBusyPercent(ctx context.Context, device string) (float64, error)
+}
 
 // New builds an Admitter over probe. limiter applies the elastic ceiling
 // live to the CI slice's cgroup; nil keeps the ceiling pinned to the floor
@@ -174,6 +234,9 @@ func New(limits Limits, probe core.HostProbe, limiter SliceLimiter, opts Options
 	if opts.WakeInterval <= 0 {
 		opts.WakeInterval = 5 * time.Second
 	}
+	if opts.StarvationBound <= 0 {
+		opts.StarvationBound = defaultStarvationBound
+	}
 	a := &Admitter{
 		limits:     limits,
 		probe:      probe,
@@ -188,7 +251,7 @@ func New(limits Limits, probe core.HostProbe, limiter SliceLimiter, opts Options
 		tickets:    make(map[string]core.Ticket),
 		runners:    make(map[string]int),
 		repoMemory: make(map[string]int64),
-		waiting:    make(map[string]time.Time),
+		waiting:    make(map[string]waitState),
 	}
 	if opts.Registerer != nil {
 		if err := a.m.register(opts.Registerer); err != nil {
@@ -197,7 +260,46 @@ func New(limits Limits, probe core.HostProbe, limiter SliceLimiter, opts Options
 	}
 	a.m.floor.Set(float64(limits.MemoryBudget))
 	a.m.ceiling.Set(float64(limits.MemoryBudget))
+	a.refreshDevice()
 	return a, nil
+}
+
+// defaultStarvationBound bounds the best-fit ordering yield (ADR-016): a
+// request denied only because a smaller one is also waiting is guaranteed
+// admission once it has waited this long, continuously, regardless of what
+// else is pending.
+const defaultStarvationBound = 3 * time.Minute
+
+// refreshDevice (re)resolves the block device backing DataDir. Called once
+// from New and on every Run tick, so a remount (a volume grown or replaced)
+// is picked up without a restart. Resolution failing is logged once, at the
+// transition, and falls back to host-wide IO PSI — never a crash.
+func (a *Admitter) refreshDevice() {
+	dr, ok := a.probe.(DeviceResolver)
+	if !ok || a.limits.DataDir == "" {
+		return
+	}
+	name, err := dr.ResolveDataDevice(a.limits.DataDir)
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	switch {
+	case err != nil:
+		if !a.deviceResolveErr {
+			a.log.Warn("resolve CI data device; falling back to host-wide IO pressure", "dataDir", a.limits.DataDir, "err", err)
+		}
+		a.deviceResolveErr = true
+		if a.device != "" {
+			a.device = ""
+			a.dev = deviceReading{}
+			a.deviceIOFailed = false
+		}
+	case name != a.device:
+		a.log.Info("CI data device resolved", "dataDir", a.limits.DataDir, "device", name)
+		a.device = name
+		a.dev = deviceReading{} // a new device has no sample history
+		a.deviceResolveErr = false
+		a.deviceIOFailed = false
+	}
 }
 
 // TryAcquire reserves capacity for one runner of repoName with profile p.
@@ -208,6 +310,7 @@ func (a *Admitter) TryAcquire(repoName string, p core.Profile, repoCap int) (cor
 	disk := a.readDisk()
 	psi := a.readPSI()
 	mem := a.readMemUse()
+	dev := a.readDeviceIO()
 	budget := a.liveBudget()
 
 	a.mu.Lock()
@@ -215,12 +318,17 @@ func (a *Admitter) TryAcquire(repoName string, p core.Profile, repoCap int) (cor
 	now := a.now()
 	a.pruneWaitingLocked(now)
 
-	if code, reason := a.checkLocked(repoName, p, repoCap, disk, psi, mem, budget); code != "" {
+	if code, reason := a.checkLocked(repoName, p, repoCap, disk, psi, mem, dev, budget, now); code != "" {
 		a.m.denials.WithLabelValues(code).Inc()
 		a.lastDenial, a.lastDenialAt = reason, now
 		// A repo at its own cap isn't competing for shared capacity.
 		if code != reasonRepoCap {
-			a.waiting[repoName] = now
+			since := now
+			if w, ok := a.waiting[repoName]; ok {
+				since = w.since
+			}
+			a.waiting[repoName] = waitState{lastDenied: now, since: since, memory: p.MemoryReserve}
+			a.m.starvationWait.WithLabelValues(repoName).Set(now.Sub(since).Seconds())
 		}
 		a.log.Debug("admission denied", "repo", repoName, "profile", p.Name, "reason", reason)
 		return core.Ticket{}, core.Decision{Reason: reason}
@@ -228,7 +336,10 @@ func (a *Admitter) TryAcquire(repoName string, p core.Profile, repoCap int) (cor
 
 	t := core.Ticket{ID: newTicketID(), RepoName: repoName, Memory: p.MemoryReserve, Granted: now}
 	a.addLocked(t)
-	delete(a.waiting, repoName)
+	if _, waited := a.waiting[repoName]; waited {
+		delete(a.waiting, repoName)
+		a.m.starvationWait.WithLabelValues(repoName).Set(0)
+	}
 	return t, core.Decision{Admitted: true}
 }
 
@@ -237,6 +348,7 @@ const (
 	reasonMaxRunners     = "max_runners"
 	reasonRepoCap        = "repo_cap"
 	reasonFairShare      = "fair_share"
+	reasonBestFit        = "best_fit_yield"
 	reasonMemoryBudget   = "memory_budget"
 	reasonMemoryInUse    = "memory_in_use"
 	reasonDiskProbe      = "disk_probe"
@@ -245,10 +357,11 @@ const (
 	reasonInodes         = "inodes"
 	reasonMemoryPressure = "memory_pressure"
 	reasonIOPressure     = "io_pressure"
+	reasonDeviceIOBusy   = "device_io_busy"
 	reasonCPUPressure    = "cpu_pressure"
 )
 
-func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk diskReading, psi psiReading, mem memReading, budget int64) (code, reason string) {
+func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk diskReading, psi psiReading, mem memReading, dev deviceReading, budget int64, now time.Time) (code, reason string) {
 	l := a.limits
 	if len(a.tickets) >= l.MaxRunners {
 		return reasonMaxRunners, fmt.Sprintf("max runners %d reached", l.MaxRunners)
@@ -256,12 +369,8 @@ func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk di
 	if repoCap > 0 && a.runners[repo] >= repoCap {
 		return reasonRepoCap, fmt.Sprintf("repo cap %d reached", repoCap)
 	}
-	if others := a.othersWaitingLocked(repo); others > 0 {
-		share := budget / int64(a.contendersLocked(repo))
-		if held := a.repoMemory[repo]; held >= share {
-			return reasonFairShare, fmt.Sprintf("fair share: repo holds %s (share %s) while %d other repo(s) wait",
-				config.FormatBytes(held), config.FormatBytes(share), others)
-		}
+	if code, reason := a.checkFairShareLocked(repo, p.MemoryReserve, budget); code != "" {
+		return code, reason
 	}
 	if a.reserved+p.MemoryReserve > budget {
 		return reasonMemoryBudget, fmt.Sprintf("memory budget: %s reserved + %s > %s",
@@ -293,13 +402,92 @@ func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk di
 			v, max     float64
 		}{
 			{reasonMemoryPressure, "memory", psi.v.Memory, l.MaxMemoryPressure},
-			{reasonIOPressure, "io", psi.v.IO, l.MaxIOPressure},
 			{reasonCPUPressure, "cpu", psi.v.CPU, l.MaxCPUPressure},
 		} {
 			if c.max > 0 && c.v > c.max {
 				return c.code, fmt.Sprintf("%s pressure %.1f > %g", c.name, c.v, c.max)
 			}
 		}
+	}
+	// Disk I/O (ADR-015): the resolved device's own busy% is the primary
+	// gate when available, since host-wide IO PSI also counts processes
+	// blocked on unrelated network-mount I/O. Host-wide PSI is the fallback
+	// whenever the device is unresolved or has no reading yet.
+	switch {
+	case dev.err == nil && dev.name != "" && l.MaxDeviceIOBusyPercent > 0:
+		if dev.busyPct > l.MaxDeviceIOBusyPercent {
+			return reasonDeviceIOBusy, fmt.Sprintf("device %s busy %.1f%% > %.1f%%", dev.name, dev.busyPct, l.MaxDeviceIOBusyPercent)
+		}
+	case psi.err == nil && l.MaxIOPressure > 0 && psi.v.IO > l.MaxIOPressure:
+		return reasonIOPressure, fmt.Sprintf("io pressure %.1f > %g", psi.v.IO, l.MaxIOPressure)
+	}
+	if code, reason := a.checkBestFitLocked(repo, p.MemoryReserve, now); code != "" {
+		return code, reason
+	}
+	return "", ""
+}
+
+// checkFairShareLocked (ADR-016) throttles a repo that already holds at
+// least its fair share of the budget while others wait, but ONLY when
+// admitting this request would actually risk leaving less than what those
+// other waiters are asking for — real scarcity. A request that fits
+// alongside everyone else's pending needs is never denied here: the old
+// formula ("share := budget / contenders; deny if held >= share") could
+// deny a request that would have fit fine, manufacturing scarcity that
+// didn't exist (see ADR-016 for the incident this fixes).
+func (a *Admitter) checkFairShareLocked(repo string, size, budget int64) (code, reason string) {
+	others := a.othersWaitingLocked(repo)
+	if others == 0 {
+		return "", ""
+	}
+	share := budget / int64(a.contendersLocked(repo))
+	held := a.repoMemory[repo]
+	if held < share {
+		return "", ""
+	}
+	remaining := budget - a.reserved
+	if remaining-size >= a.othersPendingNeedLocked(repo) {
+		return "", "" // enough room stays for everyone else waiting
+	}
+	return reasonFairShare, fmt.Sprintf("fair share: repo holds %s (share %s) while %d other repo(s) wait",
+		config.FormatBytes(held), config.FormatBytes(share), others)
+}
+
+// othersPendingNeedLocked sums what every other currently-waiting repo was
+// last denied for: the real minimum this repo must leave free for them.
+func (a *Admitter) othersPendingNeedLocked(repo string) int64 {
+	var need int64
+	for r, w := range a.waiting {
+		if r != repo {
+			need += w.memory
+		}
+	}
+	return need
+}
+
+// checkBestFitLocked (ADR-016) implements best-fit ordering among
+// simultaneous waiters: a request yields to a smaller pending one so more
+// jobs proceed per unit of freed capacity, UNLESS this repo has already
+// been waiting continuously for StarvationBound, in which case it is
+// force-admitted regardless — the anti-starvation guarantee. This is a soft
+// preference, not a queue: the yielded repo's own caller simply retries
+// (the controller's pump loop already does, on Changed() or its own
+// timer), so it can never deadlock.
+func (a *Admitter) checkBestFitLocked(repo string, size int64, now time.Time) (code, reason string) {
+	since := now
+	if w, ok := a.waiting[repo]; ok {
+		since = w.since
+	}
+	waited := now.Sub(since)
+	if waited >= a.opts.StarvationBound {
+		return "", ""
+	}
+	for r, w := range a.waiting {
+		if r == repo || w.memory <= 0 || w.memory >= size {
+			continue
+		}
+		return reasonBestFit, fmt.Sprintf("best-fit ordering: yielding to %s's smaller pending request (waited %s of %s)",
+			r, config.FormatDuration(waited), config.FormatDuration(a.opts.StarvationBound))
 	}
 	return "", ""
 }
@@ -328,9 +516,10 @@ func (a *Admitter) contendersLocked(repo string) int {
 }
 
 func (a *Admitter) pruneWaitingLocked(now time.Time) {
-	for r, at := range a.waiting {
-		if now.Sub(at) > a.opts.WaitWindow {
+	for r, w := range a.waiting {
+		if now.Sub(w.lastDenied) > a.opts.WaitWindow {
 			delete(a.waiting, r)
+			a.m.starvationWait.WithLabelValues(r).Set(0)
 		}
 	}
 }
@@ -417,6 +606,8 @@ func (a *Admitter) Run(ctx context.Context) error {
 		a.readDisk()
 		a.readPSI()
 		a.readMemUse()
+		a.refreshDevice()
+		a.readDeviceIO()
 		a.mu.Lock()
 		a.pruneWaitingLocked(a.now())
 		waiting := len(a.waiting) > 0
@@ -494,25 +685,28 @@ func (a *Admitter) Snapshot() core.BudgetSnapshot {
 	disk := a.readDisk()
 	psi := a.readPSI()
 	mem := a.readMemUse()
+	dev := a.readDeviceIO()
 	budget := a.liveBudget()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return core.BudgetSnapshot{
-		MemoryBudget:     budget,
-		MemoryFloor:      a.limits.MemoryBudget,
-		MemoryCeiling:    budget,
-		MemoryCeilingMax: a.elastic.maxCeiling,
-		MemoryReserved:   a.reserved,
-		MemoryInUse:      mem.used,
-		Runners:          len(a.tickets),
-		MaxRunners:       a.limits.MaxRunners,
-		DiskUsedPct:      disk.usedPct,
-		DiskFreeBytes:    disk.freeBytes,
-		InodesFreePct:    disk.inodesFreePct,
-		PSI:              psi.v,
-		LastDenial:       a.lastDenial,
-		LastDenialAt:     a.lastDenialAt,
-		PerRepo:          maps.Clone(a.runners),
+		MemoryBudget:        budget,
+		MemoryFloor:         a.limits.MemoryBudget,
+		MemoryCeiling:       budget,
+		MemoryCeilingMax:    a.elastic.maxCeiling,
+		MemoryReserved:      a.reserved,
+		MemoryInUse:         mem.used,
+		Runners:             len(a.tickets),
+		MaxRunners:          a.limits.MaxRunners,
+		DiskUsedPct:         disk.usedPct,
+		DiskFreeBytes:       disk.freeBytes,
+		InodesFreePct:       disk.inodesFreePct,
+		PSI:                 psi.v,
+		Device:              dev.name,
+		DeviceIOBusyPercent: dev.busyPct,
+		LastDenial:          a.lastDenial,
+		LastDenialAt:        a.lastDenialAt,
+		PerRepo:             maps.Clone(a.runners),
 	}
 }
 
@@ -589,6 +783,41 @@ func (a *Admitter) readMemUse() memReading {
 	return a.memUse
 }
 
+// readDeviceIO caches the device busy% reading like readDisk/readPSI/
+// readMemUse: at most one real probe call per ProbeTTL. A device that is
+// unresolved, or whose probe read fails, reads as an error here so
+// checkLocked falls back to host-wide IO PSI; the failure (and the device
+// name, if one had been resolved) is logged once, at the transition.
+func (a *Admitter) readDeviceIO() deviceReading {
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	now := a.now()
+	if !a.dev.at.IsZero() && now.Sub(a.dev.at) < a.opts.ProbeTTL {
+		return a.dev
+	}
+	device := a.device
+	dp, hasProbe := a.probe.(DeviceIOProber)
+	if device == "" || !hasProbe {
+		a.dev = deviceReading{at: now, name: device, err: errNoDeviceProbe}
+		return a.dev
+	}
+	pct, err := dp.DeviceIOBusyPercent(context.Background(), device)
+	a.dev = deviceReading{at: now, name: device, busyPct: pct, err: err}
+	switch {
+	case err != nil && !a.deviceIOFailed:
+		a.log.Warn("device I/O busy% unavailable; falling back to host-wide IO pressure", "device", device, "err", err)
+	case err == nil && a.deviceIOFailed:
+		a.log.Info("device I/O busy% available again", "device", device)
+	}
+	a.deviceIOFailed = err != nil
+	if err == nil {
+		a.m.deviceIOBusy.Set(pct)
+	}
+	return a.dev
+}
+
+var errNoDeviceProbe = errors.New("admission: no CI data device resolved")
+
 func newTicketID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:]) // crypto/rand.Read never fails on Linux
@@ -596,13 +825,15 @@ func newTicketID() string {
 }
 
 type metrics struct {
-	denials  *prometheus.CounterVec
-	reserved prometheus.Gauge
-	inUse    prometheus.Gauge
-	floor    prometheus.Gauge
-	ceiling  prometheus.Gauge
-	diskUsed prometheus.Gauge
-	psi      *prometheus.GaugeVec
+	denials        *prometheus.CounterVec
+	reserved       prometheus.Gauge
+	inUse          prometheus.Gauge
+	floor          prometheus.Gauge
+	ceiling        prometheus.Gauge
+	diskUsed       prometheus.Gauge
+	psi            *prometheus.GaugeVec
+	deviceIOBusy   prometheus.Gauge
+	starvationWait *prometheus.GaugeVec
 }
 
 func newMetrics() metrics {
@@ -635,11 +866,21 @@ func newMetrics() metrics {
 			Namespace: "lantern", Name: "psi_some_avg10",
 			Help: "Pressure stall information: avg10 \"some\" percentage.",
 		}, []string{"resource"}),
+		deviceIOBusy: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "lantern", Name: "device_io_busy_percent",
+			Help: "Live I/O busy percentage of the resolved whole block device backing DataDir (ADR-015); 0 when unresolved.",
+		}),
+		starvationWait: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: "lantern", Name: "admission_starvation_wait_seconds",
+			Help: "How long a repo has been continuously denied admission (ADR-016); 0 once admitted.",
+		}, []string{"repo"}),
 	}
 }
 
 func (m metrics) register(r prometheus.Registerer) error {
-	for _, c := range []prometheus.Collector{m.denials, m.reserved, m.inUse, m.floor, m.ceiling, m.diskUsed, m.psi} {
+	for _, c := range []prometheus.Collector{
+		m.denials, m.reserved, m.inUse, m.floor, m.ceiling, m.diskUsed, m.psi, m.deviceIOBusy, m.starvationWait,
+	} {
 		if err := r.Register(c); err != nil {
 			return err
 		}

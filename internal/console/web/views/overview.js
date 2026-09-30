@@ -77,7 +77,8 @@ export async function mount(root, ctx) {
       h('div.fcard.f-cream',
         h('span.caption', { text: 'Host pressure' }),
         h('span.big.num', { text: `${Math.round(maxPsi)}%` }),
-        h('span.body-sm', { text: `IO ${Math.round(psi.io || 0)}% · CPU ${Math.round(psi.cpu || 0)}% · memory ${Math.round(psi.memory || 0)}%` })));
+        h('span.body-sm', { text: `IO ${Math.round(psi.io || 0)}% · CPU ${Math.round(psi.cpu || 0)}% · memory ${Math.round(psi.memory || 0)}%` }),
+        h('span.body-sm.soft', { text: deviceIOText(budget) })));
 
     const table = repos.length
       ? h('div.card.table-card',
@@ -145,6 +146,14 @@ function elasticCeilingText(budget) {
   const ceiling = budget.memoryCeiling ?? budget.memoryBudget;
   if (!ceiling || ceiling <= floor) return `elastic ceiling: floor ${gib(floor)} GiB`;
   return `elastic ceiling: ${gib(ceiling)} GiB (floor ${gib(floor)} GiB)`;
+}
+
+// deviceIOText (ADR-015): the resolved disk device's own busy% is the real
+// admission gate; host-wide io pressure (shown above) also counts unrelated
+// network-mount waits and is only the fallback when the device is unknown.
+function deviceIOText(budget) {
+  if (!budget.device) return 'disk device: unresolved (gating on host-wide io pressure)';
+  return `disk ${budget.device}: ${Math.round(budget.deviceIOBusyPercent || 0)}% busy`;
 }
 
 function meter(p, label) {

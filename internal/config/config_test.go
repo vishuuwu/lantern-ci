@@ -112,6 +112,12 @@ func TestValidateRejectsNegativeWarmPoolMax(t *testing.T) {
 	require.ErrorContains(t, err, "defaults.warmPoolMax")
 }
 
+func TestValidateRejectsBadPackageCache(t *testing.T) {
+	err := Config{PackageCache: PackageCache{MaxBytes: "not-a-size", PruneInterval: Duration{-time.Minute}}}.Validate()
+	require.ErrorContains(t, err, "packageCache.maxBytes")
+	require.ErrorContains(t, err, "packageCache.pruneInterval")
+}
+
 func TestResolveDefaults(t *testing.T) {
 	r, warnings, err := Resolve(Config{}, hostFacts())
 	require.NoError(t, err)
@@ -148,6 +154,9 @@ func TestResolveDefaults(t *testing.T) {
 	require.Equal(t, 15*time.Minute, r.Runner.IdleTimeout)
 	require.Equal(t, 30*time.Second, r.Runner.StopGrace)
 	require.Equal(t, ResolvedCache{Enabled: true, MaxLeasesPerRepo: 4, MaxBytesPerRepo: 40 << 30, MaxTotalBytes: 100 << 30, TTL: 168 * time.Hour, GCInterval: 10 * time.Minute}, r.Cache)
+	require.Empty(t, r.Runner.NpmMirror)
+	require.Empty(t, r.Runner.PipMirror)
+	require.Equal(t, ResolvedPackageCache{MaxBytes: 20 << 30, PruneInterval: 15 * time.Minute}, r.PackageCache)
 	require.Equal(t, ResolvedBreaker{Threshold: 3, Backoff: []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour}}, r.Breaker)
 	require.Equal(t, 30*time.Minute, r.Alerts.MinInterval)
 	require.Equal(t, ResolvedRepoDefaults{Labels: []string{"self-hosted", "lantern"}, MaxConcurrentJobs: 8, Profile: "default", PreflightInterval: 6 * time.Hour, WarmPoolMax: 3}, r.Defaults)
@@ -160,16 +169,17 @@ func TestResolveDefaults(t *testing.T) {
 func TestResolveExplicit(t *testing.T) {
 	disabled := false
 	cfg := Config{
-		DataDir:     "/data/ci/",
-		StateDB:     "/var/db/lantern.db",
-		MetricsAddr: "off",
-		LogLevel:    "debug",
-		Resources:   Resources{CPUs: "9,4-8", MemoryBudget: "10Gi", MemoryMax: "12Gi", MaxCPUPressure: 50, MaxIOPressure: -1},
-		Disk:        Disk{Quota: "none", MinFree: "5G"},
-		Runner:      Runner{Runtime: "none", MaxJobDuration: Duration{time.Hour}},
-		Cache:       Cache{Enabled: &disabled, MaxTotalBytes: "30Gi"},
-		Breaker:     Breaker{Threshold: 5, Backoff: []Duration{{time.Second}}},
-		Defaults:    RepoDefaults{Labels: []string{"self-hosted", "ci"}, Profile: "light"},
+		DataDir:      "/data/ci/",
+		StateDB:      "/var/db/lantern.db",
+		MetricsAddr:  "off",
+		LogLevel:     "debug",
+		Resources:    Resources{CPUs: "9,4-8", MemoryBudget: "10Gi", MemoryMax: "12Gi", MaxCPUPressure: 50, MaxIOPressure: -1},
+		Disk:         Disk{Quota: "none", MinFree: "5G"},
+		Runner:       Runner{Runtime: "none", MaxJobDuration: Duration{time.Hour}, NpmMirror: "http://lantern-npm-mirror:4873", PipMirror: "http://lantern-pip-mirror:3141/root/pypi/+simple/"},
+		Cache:        Cache{Enabled: &disabled, MaxTotalBytes: "30Gi"},
+		PackageCache: PackageCache{MaxBytes: "5Gi", PruneInterval: Duration{30 * time.Minute}},
+		Breaker:      Breaker{Threshold: 5, Backoff: []Duration{{time.Second}}},
+		Defaults:     RepoDefaults{Labels: []string{"self-hosted", "ci"}, Profile: "light"},
 	}
 	r, warnings, err := Resolve(cfg, hostFacts())
 	require.NoError(t, err)
@@ -188,6 +198,9 @@ func TestResolveExplicit(t *testing.T) {
 	require.Equal(t, QuotaNone, r.Disk.Quota)
 	require.Equal(t, int64(5e9), r.Disk.MinFree)
 	require.Equal(t, RuntimeNone, r.Runner.Runtime)
+	require.Equal(t, "http://lantern-npm-mirror:4873", r.Runner.NpmMirror)
+	require.Equal(t, "http://lantern-pip-mirror:3141/root/pypi/+simple/", r.Runner.PipMirror)
+	require.Equal(t, ResolvedPackageCache{MaxBytes: 5 << 30, PruneInterval: 30 * time.Minute}, r.PackageCache)
 	require.False(t, r.Cache.Enabled)
 	require.Equal(t, int64(30<<30), r.Cache.MaxTotalBytes)
 	require.Equal(t, 5, r.Breaker.Threshold)

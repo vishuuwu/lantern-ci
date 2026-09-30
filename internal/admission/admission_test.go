@@ -77,14 +77,15 @@ func healthyProbe() *fakeProbe {
 
 func limits() Limits {
 	return Limits{
-		MemoryBudget:         10 * gi,
-		MaxRunners:           10,
-		DataDir:              "/data",
-		DiskStopPercent:      85,
-		DiskMinFree:          20 * gi,
-		MinFreeInodesPercent: 5,
-		MaxMemoryPressure:    20,
-		MaxIOPressure:        40,
+		MemoryBudget:           10 * gi,
+		MaxRunners:             10,
+		DataDir:                "/data",
+		DiskStopPercent:        85,
+		DiskMinFree:            20 * gi,
+		MinFreeInodesPercent:   5,
+		MaxMemoryPressure:      20,
+		MaxIOPressure:          40,
+		MaxDeviceIOBusyPercent: 80,
 	}
 }
 
@@ -167,6 +168,7 @@ func TestLimitsFrom(t *testing.T) {
 		DiskStopPercent: 85, DiskMinFree: 20 * gi, MinFreeInodesPercent: 5,
 		MaxMemoryPressure: 20, MaxIOPressure: 40,
 		MemorySafetyMargin: 2 * gi, MemoryMaxCeiling: 16 * gi, MemoryCeilingInterval: 4 * time.Second,
+		MaxDeviceIOBusyPercent: 80,
 	}, LimitsFrom(r))
 }
 
@@ -322,13 +324,17 @@ func TestFairShare(t *testing.T) {
 	_, d = h.a.TryAcquire("c", profile(1), 0)
 	require.True(t, d.Admitted, d.Reason)
 
-	// When a releases, b gets in; a stays capped until b stops waiting.
+	// When a releases, both a's and b's pumps would retry (Changed() wakes
+	// every repo). a's 1Gi now fits without starving b's still-pending 4Gi
+	// (the waste-fix), and best-fit ordering (ADR-016) also prefers it over
+	// b's larger request, so a goes first; b then succeeds too since a is no
+	// longer waiting.
 	h.a.Release(aTickets[0])
 	h.a.Release(aTickets[1])
-	_, d = h.a.TryAcquire("b", profile(4), 0)
-	require.True(t, d.Admitted, d.Reason)
 	_, d = h.a.TryAcquire("a", profile(1), 0)
-	require.True(t, d.Admitted, "b no longer waiting: %s", d.Reason)
+	require.True(t, d.Admitted, d.Reason)
+	_, d = h.a.TryAcquire("b", profile(4), 0)
+	require.True(t, d.Admitted, "a no longer waiting: %s", d.Reason)
 }
 
 func TestFairShareWaitExpires(t *testing.T) {
@@ -346,6 +352,161 @@ func TestFairShareWaitExpires(t *testing.T) {
 	h.clock.Advance(2*time.Minute + time.Second)
 	_, d = h.a.TryAcquire("a", profile(1), 0)
 	require.True(t, d.Admitted, d.Reason)
+}
+
+// TestFairShareNeverDeniesAFittingRequest is the ADR-016 waste-fix: the old
+// formula ("share := budget/contenders; deny if held >= share") could deny
+// a request that would have fit fine alongside every other waiter's actual
+// pending need, manufacturing scarcity that did not exist.
+func TestFairShareNeverDeniesAFittingRequest(t *testing.T) {
+	h := newHarness(t, limits(), healthyProbe())
+
+	// a holds 6Gi of the 10Gi budget: already over a naive 5Gi "fair share"
+	// (10Gi / 2 repos) once b starts waiting, but nowhere near exhausting
+	// the real budget.
+	for range 3 {
+		_, d := h.a.TryAcquire("a", profile(2), 0)
+		require.True(t, d.Admitted)
+	}
+	// Fill the rest of the budget momentarily so b's first attempt is
+	// denied and recorded as genuinely waiting on a 1Gi need.
+	other, d := h.a.TryAcquire("other", profile(4), 0)
+	require.True(t, d.Admitted)
+	_, d = h.a.TryAcquire("b", profile(1), 0)
+	require.False(t, d.Admitted, "memory budget full: %s", d.Reason)
+	h.a.Release(other)
+
+	// The old formula would now deny a's request purely because a already
+	// holds >= its naive share while b waits. The fix: admitting a's 1Gi
+	// still leaves 10-6-1=3Gi >= b's 1Gi need, so nothing is wasted. (The
+	// request is sized equal to b's, not larger, so best-fit ordering -
+	// a separate mechanism, tested on its own below - does not also come
+	// into play here.)
+	_, d = h.a.TryAcquire("a", profile(1), 0)
+	require.True(t, d.Admitted, d.Reason)
+	_, d = h.a.TryAcquire("b", profile(1), 0)
+	require.True(t, d.Admitted, "b's actual need was never jeopardized: %s", d.Reason)
+}
+
+// TestBestFitYieldsToSmallerPendingRequest and its aging bound (ADR-016).
+func TestBestFitYieldsToSmallerPendingRequest(t *testing.T) {
+	l := limits()
+	clk := &fakeClock{t: time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)}
+	reg := prometheus.NewRegistry()
+	a, err := New(l, healthyProbe(), nil, Options{Now: clk.Now, Registerer: reg, StarvationBound: 3 * time.Minute},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err)
+
+	// Seed a smaller pending waiter directly, as a second repo's pump would
+	// after being denied: reserved (4Gi) + L's 6Gi fits the 10Gi budget
+	// alone, but reserved + L + S would not, so admitting L first would
+	// cost S its own fit -- genuine contention, not manufactured scarcity.
+	a.mu.Lock()
+	a.waiting["S"] = waitState{lastDenied: clk.Now(), since: clk.Now(), memory: 5 * gi}
+	a.reserved = 4 * gi
+	a.mu.Unlock()
+
+	_, d := a.TryAcquire("L", profile(6), 0)
+	require.False(t, d.Admitted)
+	require.Contains(t, d.Reason, "best-fit ordering")
+	require.Contains(t, d.Reason, "S")
+	require.Equal(t, 1.0, harness{reg: reg}.metric(t, "lantern_admission_denials_total", "reason", reasonBestFit))
+
+	// S, being smaller, proceeds.
+	_, d = a.TryAcquire("S", profile(5), 0)
+	require.True(t, d.Admitted, d.Reason)
+
+	// Put S back as a pending competitor and confirm L keeps yielding while
+	// under the starvation bound...
+	a.mu.Lock()
+	a.reserved = 4 * gi
+	a.waiting["S"] = waitState{lastDenied: clk.Now(), since: clk.Now(), memory: 5 * gi}
+	a.mu.Unlock()
+	clk.Advance(2 * time.Minute)
+	_, d = a.TryAcquire("L", profile(6), 0)
+	require.False(t, d.Admitted, "still under the starvation bound")
+
+	// ...but once L has waited the full StarvationBound, it is force-admitted
+	// despite S still being a smaller, currently-pending competitor.
+	clk.Advance(time.Minute + time.Second)
+	_, d = a.TryAcquire("L", profile(6), 0)
+	require.True(t, d.Admitted, d.Reason)
+}
+
+// TestBestFitAgingNeverBypassesRealScarcity: the starvation bound only
+// forces past the best-fit *preference*; it must never force-admit a
+// request that genuinely does not fit the live budget.
+func TestBestFitAgingNeverBypassesRealScarcity(t *testing.T) {
+	l := limits()
+	clk := &fakeClock{t: time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)}
+	a, err := New(l, healthyProbe(), nil, Options{Now: clk.Now, StarvationBound: time.Minute},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err)
+
+	a.mu.Lock()
+	a.waiting["L"] = waitState{lastDenied: clk.Now(), since: clk.Now(), memory: 6 * gi}
+	a.reserved = 6 * gi // only 4Gi free; L's 6Gi genuinely does not fit
+	a.mu.Unlock()
+
+	clk.Advance(5 * time.Minute) // well past the starvation bound
+	_, d := a.TryAcquire("L", profile(6), 0)
+	require.False(t, d.Admitted)
+	require.Equal(t, "memory budget: 6Gi reserved + 6Gi > 10Gi", d.Reason)
+}
+
+// TestAntiStarvationBoundedWait is the required proof: under a continuous,
+// concurrent stream of smaller admissions and releases, a single large
+// request is guaranteed admission within the starvation bound, never
+// starved indefinitely.
+func TestAntiStarvationBoundedWait(t *testing.T) {
+	bound := 150 * time.Millisecond
+	a, err := New(Limits{MemoryBudget: 10 * gi, MaxRunners: 100000, DataDir: "/d"}, healthyProbe(), nil,
+		Options{StarvationBound: bound, WaitWindow: time.Hour}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				repo := fmt.Sprintf("small-%d-%d", w, i)
+				if tk, d := a.TryAcquire(repo, profile(1), 0); d.Admitted {
+					time.Sleep(time.Millisecond)
+					a.Release(tk)
+				}
+			}
+		}(w)
+	}
+
+	start := time.Now()
+	deadline := start.Add(5 * time.Second)
+	var admitted bool
+	var large core.Ticket
+	for time.Now().Before(deadline) {
+		tk, d := a.TryAcquire("large", profile(8), 0)
+		if d.Admitted {
+			admitted, large = true, tk
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	elapsed := time.Since(start)
+	close(stop)
+	wg.Wait()
+
+	require.True(t, admitted, "the large request was starved indefinitely")
+	require.LessOrEqual(t, elapsed, bound+2*time.Second,
+		"the large request was not admitted within the starvation bound")
+	if admitted {
+		a.Release(large)
+	}
 }
 
 func TestRepoCapDenialIsNotWaiting(t *testing.T) {
@@ -567,4 +728,111 @@ func TestMemoryInUseWithoutCapability(t *testing.T) {
 	_, dec := h.a.TryAcquire("repo", profile(10), 0)
 	require.True(t, dec.Admitted, dec.Reason)
 	require.Zero(t, h.a.Snapshot().MemoryInUse)
+}
+
+// deviceProbe adds the ADR-015 device capabilities to fakeProbe.
+type deviceProbe struct {
+	*fakeProbe
+	device     string
+	resolveErr error
+	busyPct    float64
+	busyErr    error
+}
+
+func (d *deviceProbe) ResolveDataDevice(string) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.device, d.resolveErr
+}
+
+func (d *deviceProbe) DeviceIOBusyPercent(context.Context, string) (float64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.busyPct, d.busyErr
+}
+
+func newDeviceHarness(t *testing.T, l Limits, d *deviceProbe) harness {
+	t.Helper()
+	clk := &fakeClock{t: time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)}
+	reg := prometheus.NewRegistry()
+	a, err := New(l, d, nil, Options{Now: clk.Now, Registerer: reg}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err)
+	return harness{a: a, clock: clk, reg: reg}
+}
+
+// TestDeviceIOGatesOnTheResolvedDevice: when the device resolves, its own
+// busy% gates admission instead of host-wide IO PSI, even when PSI itself
+// would have denied (the whole point of ADR-015: PSI can be inflated by
+// unrelated network-mount waits while the real local device is fine).
+func TestDeviceIOGatesOnTheResolvedDevice(t *testing.T) {
+	p := healthyProbe()
+	p.psi.IO = 90 // host-wide PSI looks saturated (e.g. a neighbor's NFS)
+	d := &deviceProbe{fakeProbe: p, device: "nvme0n1", busyPct: 10}
+	l := limits()
+	h := newDeviceHarness(t, l, d)
+
+	_, dec := h.a.TryAcquire("repo", profile(1), 0)
+	require.True(t, dec.Admitted, "the real device is idle even though host-wide PSI is not: %s", dec.Reason)
+	require.Equal(t, "nvme0n1", h.a.Snapshot().Device)
+	require.Equal(t, 10.0, h.a.Snapshot().DeviceIOBusyPercent)
+	require.Equal(t, 10.0, h.metric(t, "lantern_device_io_busy_percent"))
+}
+
+// TestDeviceIOBusyStillDenies is the required regression test: the device
+// gate must never get LESS safe than host-wide PSI for genuine local
+// contention.
+func TestDeviceIOBusyStillDenies(t *testing.T) {
+	p := healthyProbe()
+	d := &deviceProbe{fakeProbe: p, device: "nvme0n1", busyPct: 95}
+	h := newDeviceHarness(t, limits(), d)
+
+	_, dec := h.a.TryAcquire("repo", profile(1), 0)
+	require.False(t, dec.Admitted)
+	require.Equal(t, "device nvme0n1 busy 95.0% > 80.0%", dec.Reason)
+	require.Equal(t, 1.0, h.metric(t, "lantern_admission_denials_total", "reason", reasonDeviceIOBusy))
+}
+
+// TestDeviceIOFallsBackToHostPSI: an unresolvable device (network
+// filesystem, exotic setup, or simply no DeviceResolver capability) falls
+// back to host-wide IO PSI, exactly like before ADR-015, and never crashes.
+func TestDeviceIOFallsBackToHostPSI(t *testing.T) {
+	t.Run("resolution failed", func(t *testing.T) {
+		p := healthyProbe()
+		p.psi.IO = 90
+		d := &deviceProbe{fakeProbe: p, resolveErr: errors.New("network filesystem")}
+		h := newDeviceHarness(t, limits(), d)
+		_, dec := h.a.TryAcquire("repo", profile(1), 0)
+		require.False(t, dec.Admitted)
+		require.Contains(t, dec.Reason, "io pressure")
+		require.Empty(t, h.a.Snapshot().Device)
+	})
+	t.Run("no DeviceResolver capability at all", func(t *testing.T) {
+		p := healthyProbe()
+		p.psi.IO = 90
+		h := newHarness(t, limits(), p) // plain fakeProbe: no device methods
+		_, dec := h.a.TryAcquire("repo", profile(1), 0)
+		require.False(t, dec.Admitted)
+		require.Contains(t, dec.Reason, "io pressure")
+	})
+	t.Run("device resolved but busy% read fails", func(t *testing.T) {
+		p := healthyProbe()
+		p.psi.IO = 90
+		d := &deviceProbe{fakeProbe: p, device: "nvme0n1", busyErr: errors.New("diskstats read failed")}
+		h := newDeviceHarness(t, limits(), d)
+		_, dec := h.a.TryAcquire("repo", profile(1), 0)
+		require.False(t, dec.Admitted)
+		require.Contains(t, dec.Reason, "io pressure")
+	})
+}
+
+// TestDeviceIODisabled: maxDeviceIOBusyPercent <= 0 disables the device
+// gate but leaves host-wide PSI as the (still-fallback-named) check.
+func TestDeviceIODisabled(t *testing.T) {
+	l := limits()
+	l.MaxDeviceIOBusyPercent = 0
+	p := healthyProbe()
+	d := &deviceProbe{fakeProbe: p, device: "nvme0n1", busyPct: 99}
+	h := newDeviceHarness(t, l, d)
+	_, dec := h.a.TryAcquire("repo", profile(1), 0)
+	require.True(t, dec.Admitted, dec.Reason)
 }

@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -38,6 +40,9 @@ type Options struct {
 	Docker DockerInfo
 	// CPUCount overrides CPU discovery (default: this process's affinity mask).
 	CPUCount func() (int, error)
+	// Now overrides the clock DeviceIOBusyPercent uses to time samples
+	// (default time.Now; tests point it at a fake clock).
+	Now func() time.Time
 }
 
 // Probe implements core.HostProbe.
@@ -47,7 +52,14 @@ type Probe struct {
 	slice    string
 	docker   DockerInfo
 	cpuCount func() (int, error)
+	now      func() time.Time
 	log      *slog.Logger
+
+	// devMu guards devSamples, the previous /proc/diskstats reading kept per
+	// device so DeviceIOBusyPercent computes a delta against the last call
+	// instead of blocking on two spaced-out reads.
+	devMu      sync.Mutex
+	devSamples map[string]diskstatsSample
 }
 
 var _ core.HostProbe = (*Probe)(nil)
@@ -67,6 +79,10 @@ func New(opts Options, logger *slog.Logger) *Probe {
 	}
 	if p.cpuCount == nil {
 		p.cpuCount = affinityCPUCount
+	}
+	p.now = opts.Now
+	if p.now == nil {
+		p.now = time.Now
 	}
 	return p
 }

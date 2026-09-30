@@ -120,18 +120,24 @@ type BudgetSnapshot struct {
 	// elastic growth is off or degraded (see docs/operations.md).
 	MemoryCeiling int64 `json:"memoryCeiling"`
 	// MemoryCeilingMax is the configured absolute cap on MemoryCeiling.
-	MemoryCeilingMax int64          `json:"memoryCeilingMax"`
-	MemoryReserved   int64          `json:"memoryReserved"`
-	MemoryInUse      int64          `json:"memoryInUse,omitempty"`
-	Runners          int            `json:"runners"`
-	MaxRunners       int            `json:"maxRunners"`
-	DiskUsedPct      float64        `json:"diskUsedPct"`
-	DiskFreeBytes    int64          `json:"diskFreeBytes"`
-	InodesFreePct    float64        `json:"inodesFreePct"`
-	PSI              PSI            `json:"psi"`
-	LastDenial       string         `json:"lastDenial,omitempty"`
-	LastDenialAt     time.Time      `json:"lastDenialAt"`
-	PerRepo          map[string]int `json:"perRepo,omitempty"` // runners per repo
+	MemoryCeilingMax int64   `json:"memoryCeilingMax"`
+	MemoryReserved   int64   `json:"memoryReserved"`
+	MemoryInUse      int64   `json:"memoryInUse,omitempty"`
+	Runners          int     `json:"runners"`
+	MaxRunners       int     `json:"maxRunners"`
+	DiskUsedPct      float64 `json:"diskUsedPct"`
+	DiskFreeBytes    int64   `json:"diskFreeBytes"`
+	InodesFreePct    float64 `json:"inodesFreePct"`
+	PSI              PSI     `json:"psi"`
+	// Device is the whole block device resolved to back DataDir ("" = could
+	// not be resolved; admission falls back to host-wide PSI.IO then).
+	// DeviceIOBusyPercent is that device's live I/O busy percentage, the
+	// primary disk I/O admission gate (ADR-015); 0 when Device is "".
+	Device              string         `json:"device,omitempty"`
+	DeviceIOBusyPercent float64        `json:"deviceIOBusyPercent,omitempty"`
+	LastDenial          string         `json:"lastDenial,omitempty"`
+	LastDenialAt        time.Time      `json:"lastDenialAt"`
+	PerRepo             map[string]int `json:"perRepo,omitempty"` // runners per repo
 }
 
 // PSI is /proc/pressure avg10 "some" percentages.

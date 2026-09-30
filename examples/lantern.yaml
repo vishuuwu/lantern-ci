@@ -67,8 +67,18 @@ resources:
   # PSI avg10 "some" percentages above which admission pauses.
   # A negative value disables a check; for CPU, 0 also disables it.
   maxMemoryPressure: 20
+  # Fallback disk I/O gate only, used when the physical device backing
+  # dataDir cannot be resolved (ADR-015): host-wide PSI also counts
+  # processes blocked on unrelated network-mount I/O, which can false-
+  # trigger with the local disk actually idle.
   maxIOPressure: 40
   maxCPUPressure: 0
+  # PRIMARY disk I/O gate (ADR-015): live busy% of the whole block device
+  # backing dataDir, from /proc/diskstats, sampled once per admission tick.
+  # "" or 0 = default 80 (NVMe queues run deep; 80% leaves headroom before
+  # jobs actually stall on queue depth while still catching genuine local
+  # contention). A negative value disables the check.
+  maxDeviceIOBusyPercent: 80
   # oom_score_adj of job containers, so the kernel kills CI before the host's
   # own services. 0 = default.
   oomScoreAdj: 800
@@ -101,6 +111,13 @@ runner:
   network: lantern
   # Pull-through registry mirror passed to the inner dockerd. "" = none.
   registryMirror: ""
+  # Pull-through npm/bun registry mirror (Verdaccio), set as each job's
+  # DEFAULT registry only; a project's own scoped (@scope:registry) or
+  # explicit unscoped registry still wins. "" = none.
+  npmMirror: ""
+  # Pull-through pip index mirror (devpi); a project's own --index-url,
+  # PIP_EXTRA_INDEX_URL or pip.conf still wins. "" = none.
+  pipMirror: ""
   # Hard kill for any runner, whatever the profile says.
   maxJobDuration: 6h
   # A runner that never received a job is removed after this.
@@ -123,6 +140,16 @@ cache:
   ttl: 168h
   # How often cache garbage collection runs.
   gcInterval: 10m
+
+# Storage caps for the npm/bun and pip pull-through mirrors (runner.npmMirror
+# / pipMirror). Each mirror gets its own budget; neither tool's own
+# retention enforces a hard byte cap, so a timer evicts the
+# least-recently-used cached files once a mirror exceeds it.
+packageCache:
+  # Per-mirror byte cap.
+  maxBytes: 20Gi
+  # How often the LRU prune sweep runs.
+  pruneInterval: 15m
 
 # Resource classes a Repository selects with spec.profile. These three are
 # built in; defining one of them here overrides only the fields you set, and

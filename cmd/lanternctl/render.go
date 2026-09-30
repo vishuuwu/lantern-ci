@@ -475,6 +475,11 @@ func renderStatus(w io.Writer, st core.SystemStatus, now time.Time) {
 	row(tw, "  Disk:", fmt.Sprintf("%s %.0f%% used, %s free, %.0f%% inodes free", bar(b.DiskUsedPct/100, 20),
 		b.DiskUsedPct, formatBytes(b.DiskFreeBytes), b.InodesFreePct))
 	row(tw, "  Pressure (avg10):", fmt.Sprintf("cpu %.1f%%, memory %.1f%%, io %.1f%%", b.PSI.CPU, b.PSI.Memory, b.PSI.IO))
+	if b.Device != "" {
+		row(tw, "  Disk I/O:", fmt.Sprintf("device %s busy %.1f%% (host-wide io pressure %.1f%%)", b.Device, b.DeviceIOBusyPercent, b.PSI.IO))
+	} else {
+		row(tw, "  Disk I/O:", fmt.Sprintf("device unresolved; gating on host-wide io pressure %.1f%%", b.PSI.IO))
+	}
 	if b.LastDenial != "" {
 		row(tw, "  Last Denial:", fmt.Sprintf("%s (%s ago)", b.LastDenial, humanDuration(now.Sub(b.LastDenialAt))))
 	}

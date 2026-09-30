@@ -33,18 +33,30 @@ const (
 	defaultIOWeight          = 25
 	defaultMaxMemoryPressure = 20
 	defaultMaxIOPressure     = 40
-	defaultOOMScoreAdj       = 800
-	defaultMaxRunners        = 64
-	defaultEvictAtPercent    = 70
-	defaultStopAtPercent     = 85
-	defaultMinFree           = 20 * gi
-	defaultMinFreeInodesPct  = 5
-	defaultMaxLeasesPerRepo  = 4
-	defaultMaxBytesPerRepo   = 40 * gi
-	defaultPidsLimit         = 8192
-	defaultBreakerThreshold  = 3
-	defaultMaxConcurrentJobs = 8
-	defaultWarmPoolMax       = 3
+	// defaultMaxDeviceIOBusyPercent (ADR-015): NVMe queues run deep, so a
+	// device that is merely busy, not saturated, still reports a high
+	// utilization number under normal concurrent CI load; 80% leaves
+	// headroom before jobs actually start stalling on queue depth, while
+	// still catching genuine local contention well before the device is
+	// pinned at 100%.
+	defaultMaxDeviceIOBusyPercent = 80
+	defaultOOMScoreAdj            = 800
+	defaultMaxRunners             = 64
+	defaultEvictAtPercent         = 70
+	defaultStopAtPercent          = 85
+	defaultMinFree                = 20 * gi
+	defaultMinFreeInodesPct       = 5
+	defaultMaxLeasesPerRepo       = 4
+	defaultMaxBytesPerRepo        = 40 * gi
+	// defaultPackageCacheMaxBytes: per-mirror cap (npm and pip mirrors each
+	// get their own budget of this size), enforced by the prune timer since
+	// this is bounding a shared blob cache, not per-repo job data.
+	defaultPackageCacheMaxBytes      = 20 * gi
+	defaultPackageCachePruneInterval = 15 * time.Minute
+	defaultPidsLimit                 = 8192
+	defaultBreakerThreshold          = 3
+	defaultMaxConcurrentJobs         = 8
+	defaultWarmPoolMax               = 3
 
 	// Auto memory budget: this share of the memory not promised to other
 	// slices, never below minAutoBudget, always leaving hostHeadroom free.
@@ -111,15 +123,16 @@ type Resolved struct {
 	CacheDir       string // <DataDir>/cache
 	LogLevel       slog.Level
 
-	Resources ResolvedResources
-	Disk      ResolvedDisk
-	Runner    ResolvedRunner
-	Cache     ResolvedCache
-	Profiles  map[string]core.Profile
-	Breaker   ResolvedBreaker
-	Alerts    ResolvedAlerts
-	Defaults  ResolvedRepoDefaults
-	Console   ResolvedConsole
+	Resources    ResolvedResources
+	Disk         ResolvedDisk
+	Runner       ResolvedRunner
+	Cache        ResolvedCache
+	PackageCache ResolvedPackageCache
+	Profiles     map[string]core.Profile
+	Breaker      ResolvedBreaker
+	Alerts       ResolvedAlerts
+	Defaults     ResolvedRepoDefaults
+	Console      ResolvedConsole
 }
 
 // ResolvedConsole is the web console's resolved configuration.
@@ -144,11 +157,16 @@ type ResolvedResources struct {
 	MemoryMax    int64
 	IOWeight     int
 	// PSI thresholds (avg10 "some" percent). <= 0 disables the check.
+	// MaxIOPressure is the fallback disk I/O gate; see MaxDeviceIOBusyPercent.
 	MaxMemoryPressure float64
 	MaxIOPressure     float64
 	MaxCPUPressure    float64
-	OOMScoreAdj       int
-	MaxRunners        int
+	// MaxDeviceIOBusyPercent is the primary disk I/O gate (ADR-015). <= 0
+	// disables the check (host-wide PSI still applies as the fallback when
+	// the device is unresolved, unless MaxIOPressure is also <= 0).
+	MaxDeviceIOBusyPercent float64
+	OOMScoreAdj            int
+	MaxRunners             int
 	// MemorySafetyMargin, MemoryMaxCeiling and MemoryCeilingInterval
 	// configure the elastic ceiling above MemoryBudget (the floor); see
 	// ADR-013 and internal/admission.
@@ -171,6 +189,8 @@ type ResolvedRunner struct {
 	DockerHost     string
 	Network        string
 	RegistryMirror string
+	NpmMirror      string
+	PipMirror      string
 	MaxJobDuration time.Duration
 	IdleTimeout    time.Duration
 	StopGrace      time.Duration
@@ -188,6 +208,13 @@ type ResolvedCache struct {
 	MaxTotalBytes    int64 // 0 = no global cap (data volume size unknown)
 	TTL              time.Duration
 	GCInterval       time.Duration
+}
+
+// ResolvedPackageCache bounds each package mirror's (npm/bun, pip) on-disk
+// storage; see config.PackageCache.
+type ResolvedPackageCache struct {
+	MaxBytes      int64
+	PruneInterval time.Duration
 }
 
 type ResolvedBreaker struct {
@@ -296,6 +323,7 @@ func (r *resolver) resolve() Resolved {
 	out.Disk = r.disk()
 	out.Runner = r.runner()
 	out.Cache = r.cache()
+	out.PackageCache = r.packageCache()
 	out.Profiles = r.profiles(out.Resources, out.Runner.MaxJobDuration)
 	out.Breaker = ResolvedBreaker{Threshold: orInt(c.Breaker.Threshold, defaultBreakerThreshold), Backoff: slices.Clone(defaultBackoff)}
 	if len(c.Breaker.Backoff) > 0 {
@@ -331,14 +359,15 @@ func (r *resolver) resolve() Resolved {
 func (r *resolver) resources() ResolvedResources {
 	c, f := r.cfg.Resources, r.facts
 	res := ResolvedResources{
-		Slice:             orStr(c.Slice, DefaultSlice),
-		CPUWeight:         orInt(c.CPUWeight, defaultCPUWeight),
-		IOWeight:          orInt(c.IOWeight, defaultIOWeight),
-		MaxMemoryPressure: orFloat(c.MaxMemoryPressure, defaultMaxMemoryPressure),
-		MaxIOPressure:     orFloat(c.MaxIOPressure, defaultMaxIOPressure),
-		MaxCPUPressure:    c.MaxCPUPressure,
-		OOMScoreAdj:       orInt(c.OOMScoreAdj, defaultOOMScoreAdj),
-		MaxRunners:        orInt(c.MaxRunners, defaultMaxRunners),
+		Slice:                  orStr(c.Slice, DefaultSlice),
+		CPUWeight:              orInt(c.CPUWeight, defaultCPUWeight),
+		IOWeight:               orInt(c.IOWeight, defaultIOWeight),
+		MaxMemoryPressure:      orFloat(c.MaxMemoryPressure, defaultMaxMemoryPressure),
+		MaxIOPressure:          orFloat(c.MaxIOPressure, defaultMaxIOPressure),
+		MaxCPUPressure:         c.MaxCPUPressure,
+		MaxDeviceIOBusyPercent: orFloat(c.MaxDeviceIOBusyPercent, defaultMaxDeviceIOBusyPercent),
+		OOMScoreAdj:            orInt(c.OOMScoreAdj, defaultOOMScoreAdj),
+		MaxRunners:             orInt(c.MaxRunners, defaultMaxRunners),
 	}
 	if !strings.HasSuffix(res.Slice, ".slice") {
 		r.fail("resources.slice: %q must end in .slice", res.Slice)
@@ -478,6 +507,8 @@ func (r *resolver) runner() ResolvedRunner {
 		DockerHost:     orStr(c.DockerHost, DefaultDockerHost),
 		Network:        orStr(c.Network, DefaultNetwork),
 		RegistryMirror: c.RegistryMirror,
+		NpmMirror:      c.NpmMirror,
+		PipMirror:      c.PipMirror,
 		MaxJobDuration: orDur(c.MaxJobDuration, 6*time.Hour),
 		IdleTimeout:    orDur(c.IdleTimeout, 15*time.Minute),
 		StopGrace:      orDur(c.StopGrace, 30*time.Second),
@@ -531,6 +562,14 @@ func (r *resolver) cache() ResolvedCache {
 		r.warn("data volume size unknown; cache.maxTotalBytes is unlimited (only per-repo caps and disk thresholds apply)")
 	}
 	return out
+}
+
+func (r *resolver) packageCache() ResolvedPackageCache {
+	c := r.cfg.PackageCache
+	return ResolvedPackageCache{
+		MaxBytes:      r.bytes(c.MaxBytes, defaultPackageCacheMaxBytes),
+		PruneInterval: orDur(c.PruneInterval, defaultPackageCachePruneInterval),
+	}
 }
 
 // profiles merges configured profiles over the built-ins, then clamps them to

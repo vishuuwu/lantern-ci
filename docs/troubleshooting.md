@@ -59,7 +59,11 @@ lantern logs -n 200                # daemon journal
 |---|---|
 | `memory budget` | reservations of running jobs fill the budget. Wait, lower the profiles, or raise `resources.memoryBudget`. |
 | `disk N% >= 85%` / `free ... < minFree` | see disk full in [operations.md](operations.md#disk-full-or-disk-n--85-denials) |
-| `memory pressure N` / `io pressure N` | the host is under real pressure; find the cause (`systemd-cgtop`), don't raise thresholds blindly |
+| `memory pressure N` | the host is under real memory pressure; find the cause (`systemd-cgtop`), don't raise thresholds blindly |
+| `device N busy P%` | the physical disk backing `dataDir` is genuinely contended (ADR-015); check `lanternctl status`'s `Budget.Disk I/O` line before raising `resources.maxDeviceIOBusyPercent` |
+| `io pressure N` | shown only when the device above could not be resolved (network filesystem, exotic setup): host-wide PSI is the fallback, and also counts unrelated network-mount waits |
+| `fair share` | this repo already holds more than its share while another repo waits, and admitting more would leave that repo without enough room (ADR-016); wait, or check whether the other repo is stuck |
+| `best-fit ordering` | a smaller pending request from another repo is being preferred for now; this repo is guaranteed to be admitted within the starvation bound (3m) regardless (ADR-016) |
 | `max runners` / `repo cap` | `resources.maxRunners` or `spec.maxConcurrentJobs` reached |
 | breaker open | `describe` shows the retry time and the last infrastructure failure |
 

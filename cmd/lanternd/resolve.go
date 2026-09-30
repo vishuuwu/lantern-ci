@@ -21,6 +21,8 @@ import (
 var _ admission.SliceMemoryProber = (*hostinfo.Probe)(nil)
 var _ admission.MemAvailableProber = (*hostinfo.Probe)(nil)
 var _ admission.SliceLimiter = (*hostinfo.SliceLimiter)(nil)
+var _ admission.DeviceResolver = (*hostinfo.Probe)(nil)
+var _ admission.DeviceIOProber = (*hostinfo.Probe)(nil)
 
 const (
 	defaultDataDir = "/var/lib/lantern"
@@ -121,6 +123,10 @@ type resolvedSummary struct {
 	MemorySafetyMargin           int64   `json:"memorySafetyMargin"`
 	MemoryMaxCeiling             int64   `json:"memoryMaxCeiling"`
 	MemoryCeilingIntervalSeconds float64 `json:"memoryCeilingIntervalSeconds"`
+	// MaxDeviceIOBusyPercent is the primary disk I/O admission gate
+	// (ADR-015); MaxIOPressure (not otherwise in this summary) is its
+	// host-wide PSI fallback when the device cannot be resolved.
+	MaxDeviceIOBusyPercent float64 `json:"maxDeviceIOBusyPercent"`
 	// SliceCgroupPath is Slice's path under /sys/fs/cgroup (nested slices
 	// split on "-"), used by render.sh to grant ReadWritePaths for exactly
 	// that one directory.
@@ -151,6 +157,7 @@ func summarize(r resolved) resolvedSummary {
 		MemoryBudget: c.Resources.MemoryBudget, MemoryMax: c.Resources.MemoryMax,
 		MemorySafetyMargin: c.Resources.MemorySafetyMargin, MemoryMaxCeiling: c.Resources.MemoryMaxCeiling,
 		MemoryCeilingIntervalSeconds: c.Resources.MemoryCeilingInterval.Seconds(),
+		MaxDeviceIOBusyPercent:       c.Resources.MaxDeviceIOBusyPercent,
 		SliceCgroupPath:              hostinfo.SlicePath(c.Resources.Slice),
 		MaxRunners:                   c.Resources.MaxRunners,
 		DataDir:                      c.DataDir, StateDB: c.StateDB, Socket: c.Socket, MetricsAddr: c.MetricsAddr,

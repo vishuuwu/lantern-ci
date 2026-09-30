@@ -52,6 +52,8 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
   - `LANTERN_RUNNER_ID`
   - `LANTERN_DOCKERD=1|0` (start an inner dockerd)
   - `LANTERN_REGISTRY_MIRROR` (optional)
+  - `LANTERN_NPM_MIRROR` (optional): a pull-through npm/bun mirror URL (Verdaccio). The entrypoint sets it as each job's DEFAULT registry only (`NPM_CONFIG_GLOBALCONFIG` for npm, `$HOME/.bunfig.toml` for bun) — never `NPM_CONFIG_REGISTRY`/`BUN_CONFIG_REGISTRY`, both of which outrank and would silently override a project's own `.npmrc`/`bunfig.toml`. A project's scoped (`@scope:registry=`) or explicit unscoped registry always wins.
+  - `LANTERN_PIP_MIRROR` (optional): a pull-through pip index URL (devpi). Set as `PIP_INDEX_URL` plus `PIP_TRUSTED_HOST` (required for a plain-HTTP mirror). A project's own `--index-url`/`--extra-index-url` (requirements.txt or its own `PIP_INDEX_URL`) still wins; `PIP_EXTRA_INDEX_URL` is left untouched.
   - `LANTERN_DOCKERD_ARGS` (optional)
   - `LANTERN_CACHE_MIN_FREE` (optional, bytes): free space the Docker data-root needs; default min(25% of its filesystem, 4 GiB)
   - plus repo `spec.env` and `runner.extraEnv`
@@ -103,7 +105,9 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
 - `admission_denials_total{reason}`
 - `memory_reserved_bytes`, `memory_budget_bytes` (the static floor), `memory_ceiling_bytes` (the live elastic ceiling; ADR-013)
 - `disk_used_ratio`
-- `psi_some_avg10{resource}`
+- `psi_some_avg10{resource}` (host-wide; `io` is the disk I/O fallback when the device is unresolved, ADR-015)
+- `device_io_busy_percent` (the resolved data-dir device's live busy%, the primary disk I/O admission gate; ADR-015)
+- `admission_starvation_wait_seconds{repo}` (how long a repo has been continuously denied; ADR-016)
 - `breaker_open{repo}`
 - `jobs_total{repo,result}`
 - `job_duration_seconds{repo}`

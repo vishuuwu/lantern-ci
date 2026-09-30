@@ -43,6 +43,10 @@ trap cleanup EXIT
 readonly DAEMON_UNIT=lanternd.service
 readonly MIRROR_UNIT=lantern-mirror.service
 readonly EGRESS_UNIT=lantern-egress.service
+readonly NPM_MIRROR_UNIT=lantern-npm-mirror.service
+readonly PIP_MIRROR_UNIT=lantern-pip-mirror.service
+readonly PACKAGE_PRUNE_SERVICE=lantern-package-cache-prune.service
+readonly PACKAGE_PRUNE_TIMER=lantern-package-cache-prune.timer
 readonly MANAGED_LABEL=dev.lantern.managed=true
 
 usage() {
@@ -582,6 +586,13 @@ re-renders units from lantern.yaml. It does not start lanternd (use 'up').
   --preseed-docker-network  pin docker's current bip/address pools so the sysbox
                             installer does not need a docker restart
   --with-mirror             run a registry pull-through mirror for jobs
+  --with-npm-mirror         run an npm/bun pull-through mirror for jobs
+                            (Verdaccio; set runner.npmMirror to use it)
+  --with-pip-mirror         run a pip pull-through mirror for jobs (devpi;
+                            set runner.pipMirror to use it). Builds
+                            lantern-pip-mirror:local (images/pip-mirror) the
+                            same way the runner image is built; --no-image
+                            skips it too.
   --with-firewall           install the nftables egress firewall for jobs
   --operator USER           add USER to the '$LANTERN_GROUP' group so they can use
                             lanternctl and the console key (repeatable; also
@@ -593,7 +604,8 @@ EOF
 }
 
 cmd_install() {
-	local vol_size="" vol_dev="" sysbox=0 mirror=0 firewall=0 image=1 rebuild=0 force=0
+	local vol_size="" vol_dev="" sysbox=0 mirror=0 npm_mirror=0 pip_mirror=0 firewall=0
+	local image=1 rebuild=0 force=0
 	local sysbox_args=() units_changed=0 operators=()
 	while (($#)); do
 		case "$1" in
@@ -602,6 +614,8 @@ cmd_install() {
 		--with-sysbox) sysbox=1 ;;
 		--allow-docker-restart | --preseed-docker-network) sysbox_args+=("$1") ;;
 		--with-mirror) mirror=1 ;;
+		--with-npm-mirror) npm_mirror=1 ;;
+		--with-pip-mirror) pip_mirror=1 ;;
 		--with-firewall) firewall=1 ;;
 		--operator) operators+=("${2:?--operator needs a user name}"); shift ;;
 		--no-image) image=0 ;;
@@ -636,20 +650,32 @@ cmd_install() {
 	fi
 	install_dirs
 	install_files "$LANTERN_ROOT"
-	install_config "$mirror"
+	install_config "$mirror" "$npm_mirror" "$pip_mirror"
 	# Re-resolve with the freshly installed lanternd so units use exactly the
 	# values the daemon will compute.
 	resolve_config
 	install_credentials_key
-	install_units "$mirror" "$firewall" && units_changed=1
+	install_units "$mirror" "$npm_mirror" "$pip_mirror" "$firewall" && units_changed=1
 	install_network
-	if ((image)); then install_runner_image "$LANTERN_ROOT" "$rebuild"; fi
+	if ((image)); then
+		install_runner_image "$LANTERN_ROOT" "$rebuild"
+		if ((pip_mirror)); then install_pip_mirror_image "$LANTERN_ROOT" "$rebuild"; fi
+	fi
 
 	if ((firewall)); then
 		as_root systemctl enable --now "$EGRESS_UNIT"
 	fi
 	if ((mirror)); then
 		as_root systemctl enable "$MIRROR_UNIT"
+	fi
+	if ((npm_mirror)); then
+		as_root systemctl enable "$NPM_MIRROR_UNIT"
+	fi
+	if ((pip_mirror)); then
+		as_root systemctl enable "$PIP_MIRROR_UNIT"
+	fi
+	if ((npm_mirror || pip_mirror)); then
+		as_root systemctl enable --now "$PACKAGE_PRUNE_TIMER"
 	fi
 	if unit_active "$DAEMON_UNIT" && ((units_changed)); then
 		log_warn "lanternd is running with the previous unit; apply with: $0 restart (jobs keep running)"
@@ -786,6 +812,7 @@ install_libdir() {
 		[[ -e "$src/$item" ]] && as_root cp -a "$src/$item" "$stage/"
 	done
 	[[ -d "$src/images/runner" ]] && as_root cp -a "$src/images/runner" "$stage/images/"
+	[[ -d "$src/images/pip-mirror" ]] && as_root cp -a "$src/images/pip-mirror" "$stage/images/"
 	[[ -f "$src/VERSION" ]] || printf '%s\n' "$(lantern_version)" | write_root_file "$stage/VERSION" 0644
 	as_root chown -R root:root "$stage"
 	if [[ -d "$LANTERN_LIBDIR" ]]; then
@@ -832,13 +859,19 @@ migrate_config() {
 }
 
 install_config() {
-	local mirror="$1" example="$LANTERN_ROOT/examples/lantern.yaml" tmp
+	local mirror="$1" npm_mirror="$2" pip_mirror="$3" example="$LANTERN_ROOT/examples/lantern.yaml" tmp
 	log_step "Configuration"
 	if as_root --read test -e "$LANTERN_CONFIG"; then
 		log_ok "$LANTERN_CONFIG exists; keeping your settings"
 		migrate_config
 		if ((mirror)) && ! as_root --read grep -qE '^\s*registryMirror:\s*"?http' "$LANTERN_CONFIG"; then
 			log_warn "set runner.registryMirror: http://$LANTERN_MIRROR_NAME:5000 in $LANTERN_CONFIG to use the mirror"
+		fi
+		if ((npm_mirror)) && ! as_root --read grep -qE '^\s*npmMirror:\s*"?http' "$LANTERN_CONFIG"; then
+			log_warn "set runner.npmMirror: http://$LANTERN_NPM_MIRROR_NAME:4873 in $LANTERN_CONFIG to use the npm/bun mirror"
+		fi
+		if ((pip_mirror)) && ! as_root --read grep -qE '^\s*pipMirror:\s*"?http' "$LANTERN_CONFIG"; then
+			log_warn "set runner.pipMirror: http://$LANTERN_PIP_MIRROR_NAME:3141/root/pypi/+simple/ in $LANTERN_CONFIG to use the pip mirror"
 		fi
 	else
 		[[ -r "$example" ]] || die "missing $example"
@@ -848,6 +881,12 @@ install_config() {
 		sed -E "s#^(  image: )lantern-runner:local#\1$LANTERN_RUNNER_IMAGE#" "$example" >"$tmp"
 		if ((mirror)); then
 			sed -i -E "s#^(  registryMirror: )\"\"#\1http://$LANTERN_MIRROR_NAME:5000#" "$tmp"
+		fi
+		if ((npm_mirror)); then
+			sed -i -E "s#^(  npmMirror: )\"\"#\1http://$LANTERN_NPM_MIRROR_NAME:4873#" "$tmp"
+		fi
+		if ((pip_mirror)); then
+			sed -i -E "s#^(  pipMirror: )\"\"#\1http://$LANTERN_PIP_MIRROR_NAME:3141/root/pypi/+simple/#" "$tmp"
 		fi
 		write_root_file "$LANTERN_CONFIG" 0640 "root:$LANTERN_GROUP" <"$tmp"
 		rm -f "$tmp"
@@ -907,16 +946,22 @@ install_credentials_key() {
 	log_warn "back up the credentials key now (docs/operations.md, 'Backup and restore'); without it stored credentials are unrecoverable"
 }
 
-# install_units MIRROR FIREWALL [TEMPLATE_ROOT]: render and install units.
-# Returns 0 when anything changed.
+# install_units MIRROR NPM_MIRROR PIP_MIRROR FIREWALL [TEMPLATE_ROOT]: render
+# and install units. Returns 0 when anything changed.
 install_units() {
-	local mirror="$1" firewall="$2" troot="${3:-$LANTERN_ROOT}" changed=0 t name dest content
+	local mirror="$1" npm_mirror="$2" pip_mirror="$3" firewall="$4" troot="${5:-$LANTERN_ROOT}"
+	local changed=0 t name dest content
 	log_step "systemd units"
 	for t in "$troot"/deploy/systemd/*.tmpl; do
 		name="$(rendered_name "$t")"
 		case "$name" in
 		data.mount) continue ;;
 		lantern-mirror.service) ((mirror)) || unit_installed "$name" || continue ;;
+		lantern-npm-mirror.service) ((npm_mirror)) || unit_installed "$name" || continue ;;
+		lantern-pip-mirror.service) ((pip_mirror)) || unit_installed "$name" || continue ;;
+		lantern-package-cache-prune.service | lantern-package-cache-prune.timer)
+			((npm_mirror || pip_mirror)) || unit_installed "$name" || continue
+			;;
 		lantern-egress.service) ((firewall)) || unit_installed "$name" || continue ;;
 		esac
 		if [[ "$name" == lantern.tmpfiles ]]; then
@@ -1000,6 +1045,29 @@ install_runner_image() {
 	fi
 }
 
+# install_pip_mirror_image SRC_ROOT REBUILD: build the pip mirror image
+# (images/pip-mirror). No usable published image exists (see the Dockerfile
+# comment), so unlike the npm mirror (verdaccio/verdaccio, pulled ready-made
+# by docker run on first start) this always builds locally.
+install_pip_mirror_image() {
+	local src="$1" rebuild="$2" img="$LANTERN_PIP_MIRROR_IMAGE"
+	log_step "pip mirror image"
+	if [[ "$img" != lantern-pip-mirror:local ]]; then
+		log_info "runner.pipMirror image is $img (not the built-in lantern-pip-mirror:local); skipping build"
+		return 0
+	fi
+	if ((!rebuild)) && docker_read image inspect "$img" >/dev/null 2>&1; then
+		log_ok "$img present (use --rebuild-image to rebuild)"
+		return 0
+	fi
+	if [[ -x "$src/images/pip-mirror/build.sh" ]]; then
+		log_info "building the pip mirror image"
+		if docker_ok; then run "$src/images/pip-mirror/build.sh"; else as_root "$src/images/pip-mirror/build.sh"; fi
+	else
+		log_warn "no images/pip-mirror/build.sh; set runner.pipMirror's image to a pullable one"
+	fi
+}
+
 # ---------- service lifecycle ----------
 
 cmd_up() {
@@ -1013,6 +1081,9 @@ cmd_up() {
 	as_root systemctl start "${RV[SLICE]}"
 	unit_installed "$EGRESS_UNIT" && as_root systemctl start "$EGRESS_UNIT"
 	unit_installed "$MIRROR_UNIT" && as_root systemctl start "$MIRROR_UNIT"
+	unit_installed "$NPM_MIRROR_UNIT" && as_root systemctl start "$NPM_MIRROR_UNIT"
+	unit_installed "$PIP_MIRROR_UNIT" && as_root systemctl start "$PIP_MIRROR_UNIT"
+	unit_installed "$PACKAGE_PRUNE_TIMER" && as_root systemctl start "$PACKAGE_PRUNE_TIMER"
 	as_root systemctl start "$DAEMON_UNIT"
 	if ! health_check; then
 		show_recent_logs
@@ -1123,6 +1194,8 @@ cmd_down() {
 			docker_cmd stop --time "$LANTERN_STOP_GRACE" $ids
 		fi
 		unit_installed "$MIRROR_UNIT" && as_root systemctl stop "$MIRROR_UNIT"
+		unit_installed "$NPM_MIRROR_UNIT" && as_root systemctl stop "$NPM_MIRROR_UNIT"
+		unit_installed "$PIP_MIRROR_UNIT" && as_root systemctl stop "$PIP_MIRROR_UNIT"
 	elif ((n > 0)); then
 		log_info "$n Lantern jobs keep running; lanternd re-adopts them on '$0 up'"
 	fi
@@ -1145,7 +1218,8 @@ cmd_status() {
 	local u st
 	resolve_quiet
 	printf '%sLantern %s%s\n' "$C_BOLD" "$(lantern_version)" "$C_RESET"
-	for u in "$DAEMON_UNIT" "${RV[SLICE]}" "$MIRROR_UNIT" "$EGRESS_UNIT"; do
+	for u in "$DAEMON_UNIT" "${RV[SLICE]}" "$MIRROR_UNIT" "$NPM_MIRROR_UNIT" "$PIP_MIRROR_UNIT" \
+		"$PACKAGE_PRUNE_TIMER" "$EGRESS_UNIT"; do
 		if [[ "$u" == "$DAEMON_UNIT" || "$u" == "${RV[SLICE]}" ]] || unit_installed "$u"; then
 			st="$(systemctl is-active "$u" 2>/dev/null || true)"
 			case "$st" in
@@ -1176,7 +1250,7 @@ cmd_logs() {
 		-f | --follow) args+=(-f) ;;
 		-n | --lines) args+=(-n "${2:?}"); shift ;;
 		--since) args+=(--since "${2:?}"); shift ;;
-		--all) unit_args+=(-u "$MIRROR_UNIT" -u "$EGRESS_UNIT") ;;
+		--all) unit_args+=(-u "$MIRROR_UNIT" -u "$NPM_MIRROR_UNIT" -u "$PIP_MIRROR_UNIT" -u "$EGRESS_UNIT") ;;
 		-h | --help)
 			echo "Usage: lantern.sh logs [-f] [-n N] [--since TIME] [--all]"
 			return 0
@@ -1234,7 +1308,7 @@ cmd_upgrade() {
 	install_binaries "$new/bin"
 	install_libdir "$new"
 	resolve_quiet
-	install_units 0 0 "$new" || true
+	install_units 0 0 0 0 "$new" || true
 	as_root systemctl start "$DAEMON_UNIT"
 	if health_check; then
 		log_ok "upgraded to $newver (previous binaries kept as .prev; '$0 rollback-binary' reverts)"
@@ -1249,7 +1323,7 @@ cmd_upgrade() {
 		safe_rm_rf "$LANTERN_LIBDIR"
 		as_root mv "$LANTERN_LIBDIR.prev" "$LANTERN_LIBDIR"
 	fi
-	install_units 0 0 "$LANTERN_LIBDIR" || true
+	install_units 0 0 0 0 "$LANTERN_LIBDIR" || true
 	as_root systemctl reset-failed "$DAEMON_UNIT" || true
 	as_root systemctl start "$DAEMON_UNIT"
 	if health_check; then
@@ -1322,7 +1396,8 @@ cmd_uninstall() {
 	confirm "Uninstall Lantern from this host? Config and data are kept unless --purge" || die "aborted"
 
 	log_step "Removing services"
-	for u in "$DAEMON_UNIT" "$MIRROR_UNIT" "$EGRESS_UNIT"; do
+	for u in "$DAEMON_UNIT" "$MIRROR_UNIT" "$NPM_MIRROR_UNIT" "$PIP_MIRROR_UNIT" \
+		"$PACKAGE_PRUNE_TIMER" "$PACKAGE_PRUNE_SERVICE" "$EGRESS_UNIT"; do
 		if unit_installed "$u"; then
 			as_root systemctl disable --now "$u" || true
 			as_root rm -f "$(unit_path "$u")"
@@ -1358,8 +1433,17 @@ cmd_uninstall() {
 	if docker_read container inspect "$LANTERN_MIRROR_NAME" >/dev/null 2>&1; then
 		docker_cmd rm -f "$LANTERN_MIRROR_NAME" || true
 	fi
+	if docker_read container inspect "$LANTERN_NPM_MIRROR_NAME" >/dev/null 2>&1; then
+		docker_cmd rm -f "$LANTERN_NPM_MIRROR_NAME" || true
+	fi
+	if docker_read container inspect "$LANTERN_PIP_MIRROR_NAME" >/dev/null 2>&1; then
+		docker_cmd rm -f "$LANTERN_PIP_MIRROR_NAME" || true
+	fi
 	if docker_read image inspect "$LANTERN_RUNNER_IMAGE" >/dev/null 2>&1; then
 		docker_cmd rmi "$LANTERN_RUNNER_IMAGE" || log_warn "runner image still in use; left in place"
+	fi
+	if docker_read image inspect lantern-pip-mirror:local >/dev/null 2>&1; then
+		docker_cmd rmi lantern-pip-mirror:local || log_warn "pip mirror image still in use; left in place"
 	fi
 	mount_unit="${RV[MOUNT_UNIT]}"
 	if [[ -n "$mount_unit" ]] && unit_installed "$mount_unit" && as_root --read grep -q 'provision-volume.sh' "$(unit_path "$mount_unit")"; then
@@ -1479,6 +1563,7 @@ cmd_dist() {
 	[[ -f "$LANTERN_ROOT/README.md" ]] && run cp "$LANTERN_ROOT/README.md" "$stage/"
 	[[ -f "$LANTERN_ROOT/LICENSE" ]] && run cp "$LANTERN_ROOT/LICENSE" "$stage/"
 	[[ -d "$LANTERN_ROOT/images/runner" ]] && run cp -a "$LANTERN_ROOT/images/runner" "$stage/images/"
+	[[ -d "$LANTERN_ROOT/images/pip-mirror" ]] && run cp -a "$LANTERN_ROOT/images/pip-mirror" "$stage/images/"
 	is_dry_run || printf '%s\n' "$ver" >"$stage/VERSION"
 	if ((with_image)); then
 		docker_ok || die "--with-image needs docker access"

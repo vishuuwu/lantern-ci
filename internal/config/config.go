@@ -23,16 +23,17 @@ type Config struct {
 	// dev.lantern.instance=<instance>. Default "default".
 	Instance string `json:"instance,omitempty"`
 
-	Resources Resources          `json:"resources,omitempty"`
-	Disk      Disk               `json:"disk,omitempty"`
-	Runner    Runner             `json:"runner,omitempty"`
-	Cache     Cache              `json:"cache,omitempty"`
-	Profiles  map[string]Profile `json:"profiles,omitempty"`
-	Breaker   Breaker            `json:"breaker,omitempty"`
-	Alerts    Alerts             `json:"alerts,omitempty"`
-	Defaults  RepoDefaults       `json:"defaults,omitempty"`
-	LogLevel  string             `json:"logLevel,omitempty"` // debug|info|warn|error
-	Console   Console            `json:"console,omitempty"`
+	Resources    Resources          `json:"resources,omitempty"`
+	Disk         Disk               `json:"disk,omitempty"`
+	Runner       Runner             `json:"runner,omitempty"`
+	Cache        Cache              `json:"cache,omitempty"`
+	PackageCache PackageCache       `json:"packageCache,omitempty"`
+	Profiles     map[string]Profile `json:"profiles,omitempty"`
+	Breaker      Breaker            `json:"breaker,omitempty"`
+	Alerts       Alerts             `json:"alerts,omitempty"`
+	Defaults     RepoDefaults       `json:"defaults,omitempty"`
+	LogLevel     string             `json:"logLevel,omitempty"` // debug|info|warn|error
+	Console      Console            `json:"console,omitempty"`
 }
 
 // Console configures the web console.
@@ -75,9 +76,21 @@ type Resources struct {
 	// IOWeight for the slice. Default 25.
 	IOWeight int `json:"ioWeight,omitempty"`
 	// PSI thresholds (avg10, percent "some") above which admission pauses.
+	// MaxIOPressure is host-wide (/proc/pressure/io) and only used as a
+	// FALLBACK when the physical device backing DataDir cannot be resolved;
+	// see MaxDeviceIOBusyPercent, the primary disk I/O gate (ADR-015). Host
+	// I/O PSI also counts processes blocked on unrelated network-mount I/O,
+	// which can false-trigger even while the local disk is idle.
 	MaxMemoryPressure float64 `json:"maxMemoryPressure,omitempty"` // default 20
-	MaxIOPressure     float64 `json:"maxIOPressure,omitempty"`     // default 40
+	MaxIOPressure     float64 `json:"maxIOPressure,omitempty"`     // default 40 (fallback only)
 	MaxCPUPressure    float64 `json:"maxCPUPressure,omitempty"`    // default 0 = ignore
+	// MaxDeviceIOBusyPercent is the PRIMARY disk I/O admission gate: the
+	// percentage of wall-clock time the whole block device backing DataDir
+	// spent doing I/O (from /proc/diskstats), sampled once per admission
+	// tick. "" or 0 = default 80; a negative value disables the check.
+	// Falls back to MaxIOPressure (host-wide PSI) when the device cannot be
+	// resolved (network filesystem, exotic device-mapper topology, ...).
+	MaxDeviceIOBusyPercent float64 `json:"maxDeviceIOBusyPercent,omitempty"`
 	// OOMScoreAdj for job containers. Default 800.
 	OOMScoreAdj int `json:"oomScoreAdj,omitempty"`
 	// MaxRunners is the global hard cap on concurrent runners. Default 64.
@@ -111,6 +124,17 @@ type Runner struct {
 	Network string `json:"network,omitempty"`
 	// RegistryMirror passed to the inner dockerd, e.g. http://lantern-mirror:5000. "" = none.
 	RegistryMirror string `json:"registryMirror,omitempty"`
+	// NpmMirror is a pull-through npm/bun registry cache (Verdaccio),
+	// e.g. http://lantern-npm-mirror:4873. Set as each job's DEFAULT
+	// registry only; a project's own scoped (@scope:registry) or explicit
+	// unscoped registry in .npmrc/bunfig.toml still wins (see
+	// images/runner/entrypoint.sh). "" = none.
+	NpmMirror string `json:"npmMirror,omitempty"`
+	// PipMirror is a pull-through PyPI index cache (devpi), e.g.
+	// http://lantern-pip-mirror:3141/root/pypi/+simple/. Set as PIP_INDEX_URL;
+	// a project's own --index-url/--extra-index-url (requirements.txt, a
+	// workflow's own PIP_INDEX_URL, or pip.conf) still wins. "" = none.
+	PipMirror string `json:"pipMirror,omitempty"`
 	// MaxJobDuration hard-kills a runner. Default 6h.
 	MaxJobDuration Duration `json:"maxJobDuration,omitempty"`
 	// IdleTimeout: a runner that never got a job is removed after this. Default 15m.
@@ -133,6 +157,19 @@ type Cache struct {
 	TTL Duration `json:"ttl,omitempty"`
 	// GCInterval default 10m.
 	GCInterval Duration `json:"gcInterval,omitempty"`
+}
+
+// PackageCache bounds the on-disk storage of the shared npm/bun (Verdaccio)
+// and pip (devpi) pull-through mirrors (internal/config.Runner.NpmMirror /
+// PipMirror). Each mirror gets its own budget of MaxBytes; neither tool's
+// own retention setting enforces a hard byte cap, so a prune timer
+// (deploy/scripts/prune-package-cache.sh) evicts the least-recently-used
+// files once a mirror's data dir exceeds it.
+type PackageCache struct {
+	// MaxBytes per mirror. Default "20Gi".
+	MaxBytes string `json:"maxBytes,omitempty"`
+	// PruneInterval: how often the LRU prune sweep runs. Default 15m.
+	PruneInterval Duration `json:"pruneInterval,omitempty"`
 }
 
 // Profile is a named resource class for jobs. Memory is burstable:

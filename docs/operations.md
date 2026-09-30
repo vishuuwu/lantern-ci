@@ -128,10 +128,28 @@ Start from `lanternctl status`: it shows reserved memory against the budget, run
 | Jobs OOM-killed | `resources.memoryMax`, or a `profiles.*.memoryLimit` that fences jobs below it | `lanternctl describe` shows the OOM events with the job's peak; `status.memoryReserve` is the learned reservation, based on resident memory (page cache excluded) and never above 60% of the budget (ADR-012). |
 | Jobs slow while the host is busy | expected: `resources.cpuWeight` (25) makes CI yield | Raise the weight only if CI may compete with production. |
 | Jobs slow on an idle host | `profiles.*.cpuLimit`, `resources.cpus` / `reservedCPUs` | `cpuLimit` is a ceiling per job, not a pin. |
+| Jobs wait with "device N busy%" but the disk looks idle | `resources.maxDeviceIOBusyPercent` | Check `lanternctl status`'s `Budget.Disk I/O` line for the actual busy% before raising the threshold; this is local device contention, not a neighbor's network I/O (see [ADR-015](#disk-io-admission-gate-adr-015)). |
 | Disk "used >= stopAtPercent" | `disk.stopAtPercent`, `cache.maxBytesPerRepo`, `cache.maxTotalBytes`, or a bigger volume | Caches are evicted from `evictAtPercent` upward. |
+| npm/pip mirror storage keeps growing | `packageCache.maxBytes` | Each mirror (npm, pip) is capped independently and evicted LRU by `lantern-package-cache-prune.timer`; see below. |
 | One repository starves others | `spec.maxConcurrentJobs` | Queues are FIFO per repository and round-robin across repositories. |
 
 After changing `resources.*`, run `sudo lantern install && sudo lantern restart`. `install` re-renders the slice, and running jobs are not disturbed.
+
+### Disk I/O admission gate (ADR-015)
+
+Admission's disk I/O check gates on the *physical* device backing `dataDir`, not host-wide `/proc/pressure/io`: a neighbor's NFS or other network-mount waits count toward host-wide IO PSI even though they say nothing about local disk contention, and can pause CI for no real reason. `resources.maxDeviceIOBusyPercent` (default 80) is the primary gate: lanternd resolves the whole block device backing `dataDir` once at startup (through any loop device and partition layers; see `lanternctl status`'s `Budget.Disk I/O` line for the resolved name) and samples its live busy% from `/proc/diskstats` once per admission tick. `resources.maxIOPressure` becomes the fallback, used only when the device cannot be resolved (a network filesystem, an unsupported device-mapper/LVM topology, or any other exotic setup) — logged once, never a crash.
+
+### Admission ordering: waste-fix, best-fit and anti-starvation (ADR-016)
+
+Two refinements to admission beyond the plain memory-budget check:
+
+- The **fair-share check** no longer denies a request that would actually fit alongside every other waiting repository's pending need. It used to compare a repo's held reservation to a flat `budget / contenders` share and deny anything over that share while others waited, even when granting it would not have cost those waiters anything — wasted capacity. It now only denies when granting the request would genuinely leave less than what the other waiters are asking for.
+- **Best-fit ordering** prefers a smaller pending request over a larger one when both are contending for the same newly-freed capacity, so more jobs proceed per GiB freed. This is a soft preference (`best_fit_yield` in `lantern_admission_denials_total`), not a queue: a yielded request's own caller just retries.
+- **Anti-starvation**: a request that keeps losing to smaller ones ages, and is guaranteed admission once it has waited continuously for 3 minutes (the starvation bound), regardless of what else is pending. `lantern_admission_starvation_wait_seconds{repo}` tracks how long each repo has been continuously denied.
+
+### Package mirror storage (ADR-017)
+
+`runner.npmMirror` (Verdaccio) and `runner.pipMirror` (devpi) each get their own `packageCache.maxBytes` budget (default 20Gi), enforced by `lantern-package-cache-prune.timer` every `packageCache.pruneInterval` (default 15m). Neither tool has a built-in hard byte cap, so the timer runs `deploy/scripts/prune-package-cache.sh` against each mirror's data dir and deletes the least-recently-accessed (atime) cached files first until back under the cap — for the npm/bun mirror that's its whole `<dataDir>/npm-mirror/storage`; for the pip mirror it's only `<dataDir>/pip-mirror/+files` (the content-addressed release files), never devpi's own `.sqlite` index. A missing directory (mirror not enabled) is a silent no-op. Every eviction is safe: the deleted file is always a re-fetchable upstream artifact, never mirror state, so the next request for it is simply a cache miss, not an error. Check `systemctl status lantern-package-cache-prune.timer` and `journalctl -u lantern-package-cache-prune.service` if a mirror's storage looks stuck near its cap.
 
 ### Elastic memory ceiling (ADR-013)
 
@@ -156,7 +174,8 @@ In `lanternctl status`:
 | `Runtime` | `sysbox` is the goal; `privileged` means sysbox is missing (see [security.md](security.md)). |
 | `Budget.Memory` | reserved against the live ceiling. A full bar with an idle host means the reservations in the profiles are too high. |
 | `Budget.Elastic Ceiling` | floor / current ceiling / configured max (see [Elastic memory ceiling](#elastic-memory-ceiling-adr-013)); "now" equals the floor when growth is off or unavailable. |
-| `Pressure (avg10)` | PSI "some" percentages; admission pauses above the thresholds. |
+| `Pressure (avg10)` | host-wide PSI "some" percentages; the disk I/O fallback when the device is unresolved (see below). |
+| `Budget.Disk I/O` | the resolved physical device and its live busy% (see [Disk I/O admission gate](#disk-io-admission-gate-adr-015)), or "device unresolved" when it falls back to host-wide io pressure. |
 | `Last Denial` | why the most recent job had to wait. |
 | `Breakers` | repositories paused by infrastructure failures, with the retry time and last reason. |
 | `Warnings` | degraded configuration (no quotas, privileged runtime, cgroupfs driver...). |

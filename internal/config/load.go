@@ -175,6 +175,9 @@ func (c Config) Validate() error {
 	nonNeg("cache.ttl", c.Cache.TTL)
 	nonNeg("cache.gcInterval", c.Cache.GCInterval)
 
+	size("packageCache.maxBytes", c.PackageCache.MaxBytes)
+	nonNeg("packageCache.pruneInterval", c.PackageCache.PruneInterval)
+
 	for _, name := range slices.Sorted(maps.Keys(c.Profiles)) {
 		p := c.Profiles[name]
 		field := "profiles." + name

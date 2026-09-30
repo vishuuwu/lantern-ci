@@ -168,6 +168,8 @@ _resolve_with_lanternd() {
 		[STATE_DB]='.stateDB // .StateDB'
 		[NETWORK]='.network // .runner.network // .Runner.Network'
 		[REGISTRY_MIRROR]='.registryMirror // .runner.registryMirror // .Runner.RegistryMirror'
+		[NPM_MIRROR]='.npmMirror // .runner.npmMirror // .Runner.NpmMirror'
+		[PIP_MIRROR]='.pipMirror // .runner.pipMirror // .Runner.PipMirror'
 		[RUNNER_IMAGE]='.image // .runner.image // .Runner.Image'
 		[INSTANCE]='.instance // .Instance'
 	)
@@ -281,6 +283,18 @@ resolve_config() {
 	RV[MOUNT_UNIT]="$(systemd-escape -p --suffix=mount "${RV[DATA_DIR]}" 2>/dev/null || echo "")"
 	RV[SLICE_CGROUP_PATH]="$(slice_cgroup_path "${RV[SLICE]}")"
 
+	# packageCache is read directly from the YAML (not through
+	# _resolve_with_lanternd/_resolve_fallback above): it isn't part of
+	# `lanternd config resolve --json`'s stable summary, so this is the one
+	# source of truth regardless of which resolve path ran.
+	local pkg_cache_max pkg_cache_interval
+	pkg_cache_max="$(yaml_get "$src" packageCache.maxBytes)"
+	RV[PACKAGE_CACHE_MAX_BYTES]="$(to_bytes "${pkg_cache_max:-20Gi}")" ||
+		die "cannot parse packageCache.maxBytes '$pkg_cache_max'"
+	pkg_cache_interval="$(yaml_get "$src" packageCache.pruneInterval)"
+	RV[PACKAGE_CACHE_PRUNE_INTERVAL]="$(to_seconds "${pkg_cache_interval:-15m}")" ||
+		die "cannot parse packageCache.pruneInterval '$pkg_cache_interval'"
+
 	# Static script-level values.
 	RV[BINDIR]="$LANTERN_BINDIR"
 	RV[LIBDIR]="$LANTERN_LIBDIR"
@@ -299,6 +313,12 @@ resolve_config() {
 	RV[MIRROR_IMAGE]="$LANTERN_MIRROR_IMAGE"
 	RV[MIRROR_UPSTREAM]="$LANTERN_MIRROR_UPSTREAM"
 	RV[MIRROR_MAC]="$LANTERN_MIRROR_MAC"
+	RV[NPM_MIRROR_NAME]="$LANTERN_NPM_MIRROR_NAME"
+	RV[NPM_MIRROR_IMAGE]="$LANTERN_NPM_MIRROR_IMAGE"
+	RV[NPM_MIRROR_MAC]="$LANTERN_NPM_MIRROR_MAC"
+	RV[PIP_MIRROR_NAME]="$LANTERN_PIP_MIRROR_NAME"
+	RV[PIP_MIRROR_IMAGE]="$LANTERN_PIP_MIRROR_IMAGE"
+	RV[PIP_MIRROR_MAC]="$LANTERN_PIP_MIRROR_MAC"
 	RV[DOCKER]="$(command -v docker 2>/dev/null || echo /usr/bin/docker)"
 
 	_resolve_credential_mode

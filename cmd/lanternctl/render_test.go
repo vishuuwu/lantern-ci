@@ -164,8 +164,10 @@ func TestRenderStatus(t *testing.T) {
 			MemoryBudget: 13 << 30, MemoryFloor: 10 << 30, MemoryCeiling: 13 << 30, MemoryCeilingMax: 20 << 30,
 			MemoryReserved: 4 << 30, Runners: 3, MaxRunners: 64,
 			DiskUsedPct: 55, DiskFreeBytes: 80 << 30, InodesFreePct: 97,
-			PSI:        core.PSI{CPU: 12.5, Memory: 0.4, IO: 3},
-			LastDenial: "memory budget", LastDenialAt: *ago(2 * time.Minute),
+			PSI:                 core.PSI{CPU: 12.5, Memory: 0.4, IO: 3},
+			Device:              "nvme0n1",
+			DeviceIOBusyPercent: 27.5,
+			LastDenial:          "memory budget", LastDenialAt: *ago(2 * time.Minute),
 			PerRepo: map[string]int{"web": 1, "notetaker": 2},
 		},
 		Breakers: map[string]core.BreakerState{
