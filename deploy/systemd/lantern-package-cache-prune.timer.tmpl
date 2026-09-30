@@ -1,0 +1,12 @@
+# Rendered by lantern.sh from deploy/systemd/lantern-package-cache-prune.timer.tmpl.
+[Unit]
+Description=Periodic Lantern package mirror cache prune
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec=@@PACKAGE_CACHE_PRUNE_INTERVAL@@
+AccuracySec=1m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

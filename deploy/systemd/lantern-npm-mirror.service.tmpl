@@ -1,0 +1,39 @@
+# Rendered by lantern.sh from deploy/systemd/lantern-npm-mirror.service.tmpl.
+# npm/bun pull-through cache (Verdaccio; bun speaks the same registry
+# protocol). It publishes no host port: it is reachable only on the
+# "@@NETWORK@@" docker network as http://@@NPM_MIRROR_NAME@@:4873 (set
+# runner.npmMirror to that URL). Pass-through + cache only: the shipped
+# config (deploy/config/verdaccio.yaml) authorizes no publish group, so this
+# is never a private registry a project could accidentally publish to.
+#
+# Storage growth is bounded separately, not by this unit: see
+# lantern-package-cache-prune.service/.timer.
+[Unit]
+Description=Lantern npm/bun pull-through mirror (Verdaccio)
+Documentation=file://@@LIBDIR@@/docs/operations.md
+Requires=docker.service
+After=docker.service
+Before=lanternd.service
+RequiresMountsFor=@@DATA_DIR@@
+
+[Service]
+Type=exec
+ExecStartPre=-@@DOCKER@@ rm -f @@NPM_MIRROR_NAME@@
+ExecStartPre=@@DOCKER@@ network inspect @@NETWORK@@ --format "network {{.Name}} ok"
+# uid/gid 10001 is verdaccio/verdaccio's fixed, documented non-root image
+# user; the bind-mounted storage dir must be writable by it.
+ExecStartPre=/usr/bin/install -d -m 0755 -o 10001 -g 10001 @@DATA_DIR@@/npm-mirror/storage
+ExecStart=@@DOCKER@@ run --rm --name @@NPM_MIRROR_NAME@@ \
+  --network @@NETWORK@@ --mac-address @@NPM_MIRROR_MAC@@ \
+  --label dev.lantern.component=npm-mirror \
+  --memory 512m --pids-limit 512 \
+  --tmpfs /tmp \
+  -v @@LIBDIR@@/deploy/config/verdaccio.yaml:/verdaccio/conf/config.yaml:ro \
+  -v @@DATA_DIR@@/npm-mirror/storage:/verdaccio/storage \
+  @@NPM_MIRROR_IMAGE@@
+ExecStop=@@DOCKER@@ stop --time 10 @@NPM_MIRROR_NAME@@
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

@@ -214,6 +214,64 @@ fix_ownership() {
 	done
 }
 
+# setup_package_mirrors points bun/npm and pip at their pull-through mirrors
+# as a DEFAULT only, never overriding a project's own explicit choice:
+#
+#   - npm: NPM_CONFIG_REGISTRY is higher precedence than a project's own
+#     .npmrc, so it would silently override an explicit `registry=` there
+#     (verified: `npm config get registry` with NPM_CONFIG_REGISTRY set
+#     reports the project's line "overridden by env"). NPM_CONFIG_GLOBALCONFIG
+#     instead points npm at a "global config" file, which ranks BELOW a
+#     project's own .npmrc (verified the reverse: with NPM_CONFIG_GLOBALCONFIG
+#     set, a project .npmrc's `registry=` reports "overridden by project" and
+#     wins; a project with no `registry=` line falls through to ours). A
+#     scoped registry (`@scope:registry=...`) is an entirely different config
+#     key either way, so it is never touched by either mechanism.
+#   - bun: same shape, different file. BUN_CONFIG_REGISTRY overrides a
+#     project's bunfig.toml (verified with a real `bun install` against a
+#     throwaway HTTP server: the env var won, contacting our server instead
+#     of the project's declared registry), so it is not used either. Bun
+#     falls back to a global $HOME/.bunfig.toml only when the project (cwd
+#     upward) has none (verified both directions the same way), which is
+#     exactly RUNNER_HOME here since job repos check out under WORK_DIR, a
+#     different directory.
+#   - pip: pip has no per-project config file it discovers on its own (no
+#     analogue of .npmrc's directory walk; `pip config debug` lists only
+#     global/site/user locations plus PIP_CONFIG_FILE). A project's actual
+#     override mechanism is a `--index-url`/`--extra-index-url` line inside
+#     requirements.txt (or its own PIP_INDEX_URL in the workflow), which pip
+#     treats as a command-line option and so always outranks an env var
+#     (verified: with PIP_INDEX_URL set to a mirror, a requirements.txt
+#     carrying its own `--index-url` still logged "Looking in indexes:" that
+#     project URL, and the mirror's access log stayed empty). PIP_INDEX_URL
+#     is therefore set directly; PIP_EXTRA_INDEX_URL is left untouched, so a
+#     project's additional index stays additive. A plain-HTTP mirror also
+#     needs PIP_TRUSTED_HOST (verified: without it pip refuses the index
+#     entirely, "is not a trusted or secure host ... being ignored").
+#
+# Every artifact either mirror serves is content-addressed by exact
+# name+version (bun/npm) or by upstream file hash (pip), so caching here can
+# never serve one repo's package to a request that doesn't match on
+# name+version+hash, regardless of which repos share the mirror.
+setup_package_mirrors() {
+	if [[ -n ${LANTERN_NPM_MIRROR:-} ]]; then
+		local npmrc=$META_DIR/npmrc-global bunfig=$RUNNER_HOME/.bunfig.toml
+		printf 'registry=%s\n' "$LANTERN_NPM_MIRROR" >"$npmrc"
+		chmod 0644 "$npmrc"
+		export NPM_CONFIG_GLOBALCONFIG=$npmrc
+		printf '[install]\nregistry = "%s"\n' "$LANTERN_NPM_MIRROR" >"$bunfig"
+		as_root chown "$RUNNER_USER:$RUNNER_USER" "$bunfig"
+		chmod 0644 "$bunfig"
+	fi
+	if [[ -n ${LANTERN_PIP_MIRROR:-} ]]; then
+		export PIP_INDEX_URL=$LANTERN_PIP_MIRROR
+		# Strip scheme and everything from the first / on, leaving host[:port].
+		local host=${LANTERN_PIP_MIRROR#*://}
+		host=${host%%/*}
+		export PIP_TRUSTED_HOST=${host%%:*}
+	fi
+}
+
 # enable_cgroup_nesting lets the inner dockerd create child cgroups on a
 # cgroup v2 host: controllers can only be delegated from a cgroup with no
 # processes, so ours move into a leaf first (same as docker's dind script).
@@ -384,6 +442,7 @@ main() {
 	unset ACTIONS_RUNNER_INPUT_JITCONFIG
 
 	fix_ownership
+	setup_package_mirrors
 	check_disk "$WORK_DIR"
 	if [[ ${LANTERN_DOCKERD:-0} == 1 ]]; then
 		# Checked after dockerd starts: only a running daemon can prune it.

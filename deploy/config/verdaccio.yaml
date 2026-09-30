@@ -1,0 +1,29 @@
+# Verdaccio config for lantern-npm-mirror.service. Pass-through + cache only:
+# no publish group is configured (nothing is authorized to publish), so this
+# is never a private registry, only an uplink-caching proxy to the real npm
+# registry. bun speaks the same protocol, so `bun install` works through it
+# unchanged.
+#
+# Safety (see images/runner/entrypoint.sh): every package version is an
+# immutable, hash-verified artifact, so caching by exact name+version here is
+# collision-free between repos by construction; nothing repo-specific is
+# configured in this file.
+storage: /verdaccio/storage
+plugins: /verdaccio/plugins
+web:
+  enable: false
+uplinks:
+  npmjs:
+    url: https://registry.npmjs.org/
+    cache: true
+    max_fails: 3
+    timeout: 30s
+packages:
+  '**':
+    access: $all
+    proxy: npmjs
+log: { type: stdout, format: pretty, level: warn }
+# Generous enough for large tarballs; storage growth is bounded separately by
+# packageCache.maxBytes and the prune timer, not by this.
+max_body_size: 100mb
+listen: 0.0.0.0:4873

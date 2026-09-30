@@ -33,6 +33,8 @@ cd lantern
 ./lantern.sh up
 ```
 
+Add `--with-npm-mirror --with-pip-mirror` to also run the npm/bun and pip pull-through caches (see "npm/bun and pip mirrors" below).
+
 `install` is idempotent. Re-running it converges the host again and re-renders the units from the current `lantern.yaml`. It never starts or restarts `lanternd`; if the daemon is running with a now-stale unit, `install` tells you to run `lantern restart`. Running jobs are never touched.
 
 `install` performs these steps, in order:
@@ -95,6 +97,9 @@ Every privileged action goes through one helper that prints the command first an
 | `/etc/systemd/system/lanternd.service` | the daemon (in `system.slice`) |
 | `/etc/systemd/system/lantern.slice` | where job containers run |
 | `/etc/systemd/system/lantern-mirror.service` | optional registry mirror |
+| `/etc/systemd/system/lantern-npm-mirror.service` | optional npm/bun mirror |
+| `/etc/systemd/system/lantern-pip-mirror.service` | optional pip mirror |
+| `/etc/systemd/system/lantern-package-cache-prune.service`, `.timer` | optional npm/pip mirror storage cap |
 | `/etc/systemd/system/lantern-egress.service` | optional firewall loader |
 | `/etc/systemd/system/var-lib-lantern.mount` | optional data volume |
 | `/etc/tmpfiles.d/lantern.conf` | creates `/run/lantern` (control socket) |
@@ -161,6 +166,12 @@ sysbox packages exist for Debian and Ubuntu (amd64 and arm64) only. On Fedora or
 ## Registry mirror
 
 `--with-mirror` runs `registry:2` as a Docker Hub pull-through cache (`lantern-mirror.service`). It publishes no host port: jobs reach it on the `lantern` network at `http://lantern-mirror:5000`. On a fresh install the copied config already sets `runner.registryMirror`. On an existing config, set it yourself and restart. To raise Docker Hub rate limits, put Docker Hub credentials in `/etc/lantern/mirror.env`. The cache lives on the data volume (`<dataDir>/mirror`).
+
+## npm/bun and pip mirrors
+
+`--with-npm-mirror` runs Verdaccio as an npm/bun pull-through cache (`lantern-npm-mirror.service`), reachable only on the `lantern` network at `http://lantern-npm-mirror:4873`. `--with-pip-mirror` runs devpi in pull-through mode (`lantern-pip-mirror.service`), at `http://lantern-pip-mirror:3141/root/pypi/+simple/`; unlike the other two mirrors it is built locally (`images/pip-mirror`, no official image is published), the same way the runner image is — `--no-image` skips that build too, `--rebuild-image` forces it. On a fresh install the copied config already sets `runner.npmMirror`/`runner.pipMirror`; on an existing config, set them yourself and restart.
+
+Both are pass-through + cache only: neither accepts publishing, and every cached artifact is addressed by exact name+version (npm/bun) or upstream file hash (pip), so nothing here can serve one repo's package to a request that doesn't match. Either flag also enables `lantern-package-cache-prune.timer`, which runs `deploy/scripts/prune-package-cache.sh` on `packageCache.pruneInterval` (default 15m) to evict the least-recently-used cached files once a mirror's storage passes `packageCache.maxBytes` (default 20Gi, applied per mirror). See ADR-017 for the full precedence and safety argument, and `images/runner/entrypoint.sh` for exactly how a job's registry/index config is set without overriding a project's own.
 
 ## Egress firewall
 

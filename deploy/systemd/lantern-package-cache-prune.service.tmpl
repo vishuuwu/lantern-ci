@@ -1,0 +1,15 @@
+# Rendered by lantern.sh from deploy/systemd/lantern-package-cache-prune.service.tmpl.
+# One-shot LRU-by-bytes eviction for the npm/bun and pip pull-through mirrors
+# (deploy/scripts/prune-package-cache.sh); triggered by
+# lantern-package-cache-prune.timer. Each mirror gets its own
+# packageCache.maxBytes budget. Harmless to run when a mirror was never
+# enabled: the script no-ops on a missing directory.
+[Unit]
+Description=Lantern package mirror cache prune (npm/bun, pip)
+Documentation=file://@@LIBDIR@@/docs/operations.md
+ConditionPathExists=@@DATA_DIR@@
+
+[Service]
+Type=oneshot
+ExecStart=@@LIBDIR@@/deploy/scripts/prune-package-cache.sh @@DATA_DIR@@/npm-mirror/storage @@PACKAGE_CACHE_MAX_BYTES@@
+ExecStart=@@LIBDIR@@/deploy/scripts/prune-package-cache.sh @@DATA_DIR@@/pip-mirror/+files @@PACKAGE_CACHE_MAX_BYTES@@

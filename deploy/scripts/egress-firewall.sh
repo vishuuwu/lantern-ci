@@ -17,8 +17,9 @@
 #   - Connections to the host itself are rejected except DNS and
 #     LANTERN_FW_ALLOW_TCP_PORTS.
 #   - With LANTERN_FW_ISOLATE_JOBS=1 (default), job containers cannot talk to
-#     each other across the bridge; only the registry mirror (fixed MAC) is
-#     reachable on port 5000.
+#     each other across the bridge; only the pull-through mirrors (fixed
+#     MACs) are reachable, each on its own port: the registry mirror on
+#     5000, the npm/bun mirror on 4873, the pip mirror on 3141.
 #
 # The rules live in two dedicated tables (inet lantern_egress, bridge
 # lantern_isolation), are replaced atomically, and never touch Docker's or
@@ -147,6 +148,10 @@ table bridge $T_BRIDGE {
 		icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept
 		ether type ip ether daddr $LANTERN_MIRROR_MAC tcp dport 5000 accept
 		ether type ip ether saddr $LANTERN_MIRROR_MAC tcp sport 5000 accept
+		ether type ip ether daddr $LANTERN_NPM_MIRROR_MAC tcp dport 4873 accept
+		ether type ip ether saddr $LANTERN_NPM_MIRROR_MAC tcp sport 4873 accept
+		ether type ip ether daddr $LANTERN_PIP_MIRROR_MAC tcp dport 3141 accept
+		ether type ip ether saddr $LANTERN_PIP_MIRROR_MAC tcp sport 3141 accept
 		counter drop
 	}
 }

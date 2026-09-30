@@ -216,6 +216,28 @@ to_bytes() {
 	awk -v n="$num" -v m="$mult" 'BEGIN { printf "%.0f\n", n * m }'
 }
 
+# to_seconds "15m" / "1h30m" / "90s" -> whole seconds, for systemd timer
+# fields (which always accept a bare integer as seconds, avoiding any
+# ambiguity in re-parsing a Go time.Duration string). Prints nothing and
+# returns 1 on garbage.
+to_seconds() {
+	local v="$1" total=0 num unit
+	[[ -n "$v" ]] || return 1
+	while [[ "$v" =~ ^([0-9]+)(h|m|s)(.*)$ ]]; do
+		num="${BASH_REMATCH[1]}"
+		unit="${BASH_REMATCH[2]}"
+		v="${BASH_REMATCH[3]}"
+		case "$unit" in
+		h) total=$((total + num * 3600)) ;;
+		m) total=$((total + num * 60)) ;;
+		s) total=$((total + num)) ;;
+		esac
+	done
+	[[ -z "$v" ]] || return 1
+	((total > 0)) || return 1
+	echo "$total"
+}
+
 # human_bytes 10737418240 -> 10.0Gi
 human_bytes() {
 	awk -v b="$1" 'BEGIN {
@@ -402,6 +424,14 @@ lantern_defaults() {
 	: "${LANTERN_MIRROR_NAME:=lantern-mirror}"
 	: "${LANTERN_MIRROR_IMAGE:=docker.io/library/registry:2.8.3}"
 	: "${LANTERN_MIRROR_UPSTREAM:=https://registry-1.docker.io}"
+	# npm/bun pull-through cache (Verdaccio, pulled ready-made like the
+	# Docker registry mirror above) and pip pull-through cache (devpi-server;
+	# no official image is published, so it is built locally, see
+	# images/pip-mirror). Both are pass-through + cache only, no publishing.
+	: "${LANTERN_NPM_MIRROR_NAME:=lantern-npm-mirror}"
+	: "${LANTERN_NPM_MIRROR_IMAGE:=docker.io/verdaccio/verdaccio:5.33.0}"
+	: "${LANTERN_PIP_MIRROR_NAME:=lantern-pip-mirror}"
+	: "${LANTERN_PIP_MIRROR_IMAGE:=lantern-pip-mirror:local}"
 	: "${LANTERN_VOLUME_IMAGE_DIR:=/var/lib/lantern-images}"
 	: "${LANTERN_HEALTH_TIMEOUT:=60}"
 	: "${LANTERN_DRAIN_TIMEOUT:=3600}"
@@ -409,16 +439,21 @@ lantern_defaults() {
 	: "${LANTERN_FW_ALLOW_TCP_PORTS:=}"
 	: "${LANTERN_FW_ALLOW_CIDRS:=}"
 	: "${LANTERN_FW_ISOLATE_JOBS:=1}"
-	# Locally administered MAC pinned on the mirror so the job-isolation
-	# rules can allow exactly that one peer on the bridge.
+	# Locally administered MACs pinned on each mirror so the job-isolation
+	# rules can allow exactly those peers on the bridge.
 	: "${LANTERN_MIRROR_MAC:=02:6c:61:6e:74:01}"
+	: "${LANTERN_NPM_MIRROR_MAC:=02:6c:61:6e:74:02}"
+	: "${LANTERN_PIP_MIRROR_MAC:=02:6c:61:6e:74:03}"
+	: "${LANTERN_PACKAGE_CACHE_PRUNE_UNIT:=lantern-package-cache-prune}"
 	export LANTERN_ETC_DIR LANTERN_CONFIG LANTERN_BINDIR LANTERN_LIBDIR LANTERN_SBIN_LINK \
 		LANTERN_UNIT_DIR LANTERN_TMPFILES_DIR LANTERN_USER LANTERN_GROUP LANTERN_DOCKER_GROUP \
 		LANTERN_SERVICE_TYPE LANTERN_DAEMON_MEMORY_MAX LANTERN_DAEMON_CAPS LANTERN_SLICE_TASKS_MAX \
 		LANTERN_OOMD_PRESSURE_LIMIT LANTERN_RUNNER_IMAGE LANTERN_NETWORK_BRIDGE LANTERN_NETWORK_SUBNET \
 		LANTERN_MIRROR_NAME LANTERN_MIRROR_IMAGE LANTERN_MIRROR_UPSTREAM \
+		LANTERN_NPM_MIRROR_NAME LANTERN_NPM_MIRROR_IMAGE LANTERN_PIP_MIRROR_NAME LANTERN_PIP_MIRROR_IMAGE \
 		LANTERN_VOLUME_IMAGE_DIR LANTERN_HEALTH_TIMEOUT LANTERN_DRAIN_TIMEOUT LANTERN_STOP_GRACE \
-		LANTERN_FW_ALLOW_TCP_PORTS LANTERN_FW_ALLOW_CIDRS LANTERN_FW_ISOLATE_JOBS LANTERN_MIRROR_MAC
+		LANTERN_FW_ALLOW_TCP_PORTS LANTERN_FW_ALLOW_CIDRS LANTERN_FW_ISOLATE_JOBS LANTERN_MIRROR_MAC \
+		LANTERN_NPM_MIRROR_MAC LANTERN_PIP_MIRROR_MAC LANTERN_PACKAGE_CACHE_PRUNE_UNIT
 }
 
 # lantern_load_settings: env file (if any) then defaults.
