@@ -842,6 +842,45 @@ LEGACY_LIMIT_LINES=(
 	'    memoryLimit: 8Gi'
 )
 
+# set_mirror_field FIELD URL LABEL: passing --with-*-mirror is an explicit
+# request to use that mirror, so unlike migrate_config (which fires
+# unconditionally on a known-stale default) this only fills FIELD in when it
+# is still exactly the untouched default ("") -- never overwrites a value the
+# operator set themselves, even to something other than URL. Backs up first.
+set_mirror_field() {
+	local field="$1" url="$2" label="$3" cur tmp mode
+	cur="$(as_root --read cat "$LANTERN_CONFIG")"
+	if grep -qE "^  $field: \"\"\s*\$" <<<"$cur"; then
+		mode=fill # present, still the untouched "" default
+	elif grep -qE "^  $field:" <<<"$cur"; then
+		grep -qE "^  $field: \"?http" <<<"$cur" ||
+			log_warn "runner.$field in $LANTERN_CONFIG is already set to something else; leaving it (this is $label)"
+		return 0
+	elif grep -qxE "^runner:\s*\$" <<<"$cur"; then
+		mode=append # a config written before this field existed
+	else
+		log_warn "$LANTERN_CONFIG has no runner: section; set runner.$field: $url yourself to use $label"
+		return 0
+	fi
+	confirm "Set runner.$field: $url in $LANTERN_CONFIG to use $label?" || {
+		log_warn "set runner.$field: $url in $LANTERN_CONFIG yourself to use $label"
+		return 0
+	}
+	tmp="$(mktemp)"
+	if [[ "$mode" == fill ]]; then
+		sed -E "s#^(  $field: )\"\"\s*\$#\1$url#" <<<"$cur" >"$tmp"
+	else
+		awk -v field="$field" -v url="$url" '
+			{ print }
+			!done && $0 ~ /^runner:[[:space:]]*$/ { print "  " field ": " url; done=1 }
+		' <<<"$cur" >"$tmp"
+	fi
+	as_root cp -a "$LANTERN_CONFIG" "$LANTERN_CONFIG.bak.$(date +%Y%m%d%H%M%S)"
+	write_root_file "$LANTERN_CONFIG" 0640 "root:$LANTERN_GROUP" <"$tmp"
+	rm -f "$tmp"
+	log_ok "set runner.$field (backup kept next to $LANTERN_CONFIG)"
+}
+
 migrate_config() {
 	local cur l n=0 tmp
 	cur="$(as_root --read cat "$LANTERN_CONFIG")"
@@ -864,15 +903,9 @@ install_config() {
 	if as_root --read test -e "$LANTERN_CONFIG"; then
 		log_ok "$LANTERN_CONFIG exists; keeping your settings"
 		migrate_config
-		if ((mirror)) && ! as_root --read grep -qE '^\s*registryMirror:\s*"?http' "$LANTERN_CONFIG"; then
-			log_warn "set runner.registryMirror: http://$LANTERN_MIRROR_NAME:5000 in $LANTERN_CONFIG to use the mirror"
-		fi
-		if ((npm_mirror)) && ! as_root --read grep -qE '^\s*npmMirror:\s*"?http' "$LANTERN_CONFIG"; then
-			log_warn "set runner.npmMirror: http://$LANTERN_NPM_MIRROR_NAME:4873 in $LANTERN_CONFIG to use the npm/bun mirror"
-		fi
-		if ((pip_mirror)) && ! as_root --read grep -qE '^\s*pipMirror:\s*"?http' "$LANTERN_CONFIG"; then
-			log_warn "set runner.pipMirror: http://$LANTERN_PIP_MIRROR_NAME:3141/root/pypi/+simple/ in $LANTERN_CONFIG to use the pip mirror"
-		fi
+		((mirror)) && set_mirror_field registryMirror "http://$LANTERN_MIRROR_NAME:5000" "the Docker registry mirror"
+		((npm_mirror)) && set_mirror_field npmMirror "http://$LANTERN_NPM_MIRROR_NAME:4873" "the npm/bun mirror"
+		((pip_mirror)) && set_mirror_field pipMirror "http://$LANTERN_PIP_MIRROR_NAME:3141/root/pypi/+simple/" "the pip mirror"
 	else
 		[[ -r "$example" ]] || die "missing $example"
 		tmp="$(mktemp)"
