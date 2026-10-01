@@ -131,6 +131,7 @@ Start from `lanternctl status`: it shows reserved memory against the budget, run
 | Jobs wait with "device N busy%" but the disk looks idle | `resources.maxDeviceIOBusyPercent` | Check `lanternctl status`'s `Budget.Disk I/O` line for the actual busy% before raising the threshold; this is local device contention, not a neighbor's network I/O (see [ADR-015](#disk-io-admission-gate-adr-015)). |
 | Disk "used >= stopAtPercent" | `disk.stopAtPercent`, `cache.maxBytesPerRepo`, `cache.maxTotalBytes`, or a bigger volume | Caches are evicted from `evictAtPercent` upward. |
 | npm/pip mirror storage keeps growing | `packageCache.maxBytes` | Each mirror (npm, pip) is capped independently and evicted LRU by `lantern-package-cache-prune.timer`; see below. |
+| A repo with several concurrent leases and many base images wastes disk on duplicate layers | `cache.sharedImages` | Opt-in shared base-image pool; see below. |
 | One repository starves others | `spec.maxConcurrentJobs` | Queues are FIFO per repository and round-robin across repositories. |
 
 After changing `resources.*`, run `sudo lantern install && sudo lantern restart`. `install` re-renders the slice, and running jobs are not disturbed.
@@ -150,6 +151,27 @@ Two refinements to admission beyond the plain memory-budget check:
 ### Package mirror storage (ADR-017)
 
 `runner.npmMirror` (Verdaccio) and `runner.pipMirror` (devpi) each get their own `packageCache.maxBytes` budget (default 20Gi), enforced by `lantern-package-cache-prune.timer` every `packageCache.pruneInterval` (default 15m). Neither tool has a built-in hard byte cap, so the timer runs `deploy/scripts/prune-package-cache.sh` against each mirror's data dir and deletes the least-recently-accessed (atime) cached files first until back under the cap — for the npm/bun mirror that's its whole `<dataDir>/npm-mirror/storage`; for the pip mirror it's only `<dataDir>/pip-mirror/+files` (the content-addressed release files), never devpi's own `.sqlite` index. A missing directory (mirror not enabled) is a silent no-op. Every eviction is safe: the deleted file is always a re-fetchable upstream artifact, never mirror state, so the next request for it is simply a cache miss, not an error. Check `systemctl status lantern-package-cache-prune.timer` and `journalctl -u lantern-package-cache-prune.service` if a mirror's storage looks stuck near its cap.
+
+### Shared base-image layer pool (ADR-019)
+
+Each cache lease's inner dockerd has its own private data-root (ADR-007), so a repo with several concurrent leases that all build from the same base images (ubuntu, postgres, node, ...) stores one independent copy of those layers per lease. `cache.sharedImages` closes that gap generically — it is not tailored to any one repo's stack:
+
+1. Set the images your fleet actually needs, and turn the feature on:
+   ```yaml
+   cache:
+     sharedImages:
+       enabled: true
+       images:
+         - ubuntu:24.04
+         - postgres:17
+         - node:22
+   ```
+2. `sudo lantern install` picks up the config; `lantern-image-seed-populate.timer` (installed unconditionally, like the package-cache-prune timer, but a no-op whenever `cache.sharedImages.images` is empty) runs the populate script within `OnBootSec=10m` and every `cache.sharedImages.refreshInterval` (default 24h) after that. It can also be run by hand: `sudo systemctl start lantern-image-seed-populate.service`, then `journalctl -u lantern-image-seed-populate.service` to watch it pull.
+3. From then on, **every freshly created cache lease** (not existing ones — see below) is seeded from the pool before its first job runs, so the first build to use e.g. `node:22` in that lease does not pull it.
+
+Mechanics, if you need to reason about disk usage or a stuck populate run: the timer runs a real, throwaway dockerd (so the images actually exist on disk in dockerd's own format — there is no shortcut through `docker save`) inside a privileged container started from `runner.image`, pulls every configured image into a staging directory under `<dataDir>/shared-image-store.new`, then atomically renames it into place. `internal/cache` seeds a new lease by cloning files with `FICLONE` (copy-on-write) where the filesystem supports it — true on Lantern's own XFS data volume (ADR-005) — so the shared layers genuinely occupy disk once, not once per lease, until a lease's own dockerd diverges one. A lease already warm when you enable this, or when you add an image to the list, is not retroactively reseeded; either wait for it to cycle out normally or force it with `lanternctl cache purge <repo>`.
+
+`cache.sharedImages.maxBytes` (default 10Gi) is a sanity cap the populate script logs a warning against if exceeded — it is not enforced by deleting anything, so an operator notices a runaway image list instead of being silently capped. If the store is missing, not yet populated, or a copy fails partway, lease creation is completely unaffected: the lease is created exactly as it would be with the feature disabled, and the job simply pulls what wasn't seeded.
 
 ### Elastic memory ceiling (ADR-013)
 
