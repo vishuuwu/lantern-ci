@@ -1,6 +1,7 @@
-// Runs tab: a collapsible PR/branch/scheduled -> commit -> workflow run ->
-// job tree (docs/console/CONTRACT.md's GET .../runs). Expand/collapse state
-// lives here (keyed by group/commit key) so it survives the 5s poll.
+// Runs tab: a flat PR/branch/scheduled -> commit -> workflow run -> job feed
+// (docs/console/CONTRACT.md's GET .../runs). Every group and commit is shown
+// at once -- a status dot carries the at-a-glance signal that collapsing
+// used to, so there is nothing to expand and no state to track across polls.
 import { h, replace } from './dom.js';
 import { between, duration, parseTime, workflowFile } from './format.js';
 import { jobResultPill, loading, pill } from './ui.js';
@@ -16,6 +17,38 @@ const CONCLUSIONS = {
   timed_out: ['Timed out', 'st-attn'],
   action_required: ['Needs action', 'st-attn'],
 };
+
+// Dot color buckets, worst-first: a failed/needs-action run always wins over
+// a merely in-progress one, which wins over a clean pass. Each maps to a
+// run-dot-* class (app.css) rather than an inline style (CSP).
+const DOT_FAILURE = 'failure';
+const DOT_RUNNING = 'running';
+const DOT_SUCCESS = 'success';
+const DOT_NEUTRAL = 'neutral';
+
+function runDotColor(run) {
+  if (run.conclusion === 'success') return DOT_SUCCESS;
+  if (run.conclusion === 'cancelled' || run.conclusion === 'skipped') return DOT_NEUTRAL;
+  if (run.conclusion) return DOT_FAILURE; // failure, timed_out, action_required, ...
+  if (run.status === 'in_progress') return DOT_RUNNING;
+  return DOT_NEUTRAL; // queued, resolving
+}
+
+function groupDotColor(g) {
+  let running = false;
+  let success = false;
+  for (const c of g.commits) for (const r of c.runs) {
+    const col = runDotColor(r);
+    if (col === DOT_FAILURE) return DOT_FAILURE;
+    if (col === DOT_RUNNING) running = true;
+    else if (col === DOT_SUCCESS) success = true;
+  }
+  return running ? DOT_RUNNING : success ? DOT_SUCCESS : DOT_NEUTRAL;
+}
+
+function dot(kind) {
+  return h('span.run-dot', { class: `run-dot-${kind}` });
+}
 
 function runStatusPill(run) {
   if (run.conclusion) {
@@ -62,54 +95,40 @@ function jobsTable(jobs, { withWorkflow = false } = {}) {
 function workflowBlock(run) {
   return h('div.run-wf',
     h('div.run-wf-head.row.tight',
-      h('b', { text: run.workflow || 'Unknown workflow' }),
+      dot(runDotColor(run)),
+      h('b.mono', { text: run.workflow || 'Unknown workflow' }),
       runStatusPill(run),
       run.url ? h('a.help', { href: run.url, target: '_blank', rel: 'noopener noreferrer', text: 'View on GitHub' }) : null),
     jobsTable(run.jobs));
+}
+
+function commitNode(c) {
+  return h('div.run-commit',
+    h('div.run-commit-head',
+      h('code.run-commit-sha', c.url ? h('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer', text: c.sha }) : c.sha),
+      h('span.run-commit-msg', { text: c.message || '(no commit message)' })),
+    h('div.run-workflows.stack.s8', c.runs.map(workflowBlock)));
+}
+
+function groupNode(g) {
+  const titleNode = g.url
+    ? h('a.run-group-title', { href: g.url, target: '_blank', rel: 'noopener noreferrer', text: g.title })
+    : h('span.run-group-title', { text: g.title });
+  const kindPill = h('span.pill.run-group-kind', { class: g.kind === 'pr' ? 'run-group-kind-pr' : '', text: KIND_LABEL[g.kind] || g.kind });
+  const header = h('div.run-group-head',
+    dot(groupDotColor(g)),
+    kindPill,
+    titleNode,
+    g.kind === 'pr' && g.branch ? h('span.help', { text: g.branch }) : null);
+  const commits = g.commits.map(commitNode);
+  const more = g.moreCommits ? h('p.help', { text: `${g.moreCommits} more commit${g.moreCommits === 1 ? '' : 's'}` }) : null;
+  return h('div.run-group', header, h('div.run-commits.stack.s16', commits, more));
 }
 
 export function createRunsTree(load, { pageSize = 50, emptyHint = () => 'Push a commit or re-run a workflow on GitHub to see the first job land here.' } = {}) {
   const limit = pageSize;
   let tree = null;
   let error = '';
-  const openGroups = new Map();
-  const openCommits = new Map();
-
-  function groupOpen(g) {
-    if (!openGroups.has(g.key)) openGroups.set(g.key, g.expanded);
-    return openGroups.get(g.key);
-  }
-  function commitOpen(g, c) {
-    const k = `${g.key}\u0000${c.sha}`;
-    if (!openCommits.has(k)) openCommits.set(k, c.expanded);
-    return openCommits.get(k);
-  }
-
-  function commitNode(g, c) {
-    const summary = h('summary.run-commit-summary',
-      h('code.run-commit-sha', c.url ? h('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer', text: c.sha }) : c.sha),
-      h('span.run-commit-msg', { text: c.message || '(no commit message)' }));
-    const dtl = h('details.run-commit', { open: commitOpen(g, c) }, summary,
-      h('div.run-workflows.stack.s8', c.runs.map(workflowBlock)));
-    dtl.addEventListener('toggle', () => openCommits.set(`${g.key}\u0000${c.sha}`, dtl.open));
-    return dtl;
-  }
-
-  function groupNode(g) {
-    const titleNode = g.url
-      ? h('a.run-group-title', { href: g.url, target: '_blank', rel: 'noopener noreferrer', text: g.title })
-      : h('span.run-group-title', { text: g.title });
-    const summary = h('summary.run-group-summary',
-      h('span.pill.run-group-kind', { text: KIND_LABEL[g.kind] || g.kind }),
-      titleNode,
-      g.kind === 'pr' && g.branch ? h('span.help', { text: g.branch }) : null);
-    const commits = g.commits.map((c) => commitNode(g, c));
-    const more = g.moreCommits ? h('p.help', { text: `${g.moreCommits} more commit${g.moreCommits === 1 ? '' : 's'}` }) : null;
-    const dtl = h('details.run-group.card', { open: groupOpen(g) }, summary,
-      h('div.run-commits.stack.s8', commits, more));
-    dtl.addEventListener('toggle', () => openGroups.set(g.key, dtl.open));
-    return dtl;
-  }
 
   const el = h('div.stack.s16');
 
@@ -131,7 +150,7 @@ export function createRunsTree(load, { pageSize = 50, emptyHint = () => 'Push a 
       return;
     }
     const parts = [];
-    if (groups.length) parts.push(h('div.run-groups.stack.s16', groups.map(groupNode)));
+    if (groups.length) parts.push(h('div.run-groups.stack.s24', groups.map(groupNode)));
     if (ungrouped.length) {
       parts.push(h('div.card.table-card',
         h('div.card-head', h('h2.title-md', { text: 'Not yet linked to a run' }),

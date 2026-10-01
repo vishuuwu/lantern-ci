@@ -177,26 +177,31 @@ table.t td .help.run-reason{overflow-wrap:anywhere;min-width:16ch;max-width:48ch
 .banner.ok{background:#dde9df;color:var(--success-ink)}
 .banner.info{background:var(--surface-card);color:var(--body-strong)}
 
-/* runs tree (lib/runs.js): PR/branch/scheduled -> commit -> workflow run -> job */
-.run-group{padding:var(--s-md) var(--s-lg)}
-.run-group > summary{cursor:pointer;list-style:none}
-.run-group > summary::-webkit-details-marker{display:none}
-.run-group-summary{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+/* runs feed (lib/runs.js): a flat PR/branch/scheduled -> commit -> workflow
+   run -> job flow. Nothing collapses; a status dot carries the at-a-glance
+   signal instead, so every group and commit is visible at once. */
+.run-dot{width:9px;height:9px;border-radius:50%;flex:none}
+.run-dot-success{background:var(--success)}
+.run-dot-failure{background:var(--error)}
+.run-dot-running{background:var(--warning)}
+.run-dot-neutral{background:var(--muted-soft)}
+.run-group{padding-top:var(--s-lg);border-top:1px solid var(--hairline)}
+.run-groups > .run-group:first-child{padding-top:0;border-top:0}
+.run-group-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:var(--s-md)}
 .run-group-kind{background:var(--surface-card);color:var(--muted)}
+.run-group-kind-pr{background:var(--teal);color:#fff}
 .run-group-title{font:600 16px/1.3 var(--sans);color:var(--ink);text-decoration:none}
 .run-group-title:hover{text-decoration:underline}
-.run-commits{margin-top:var(--s-md);padding-left:var(--s-md);border-left:1px solid var(--hairline)}
-.run-commit{border:0}
-.run-commit > summary{cursor:pointer;list-style:none;display:flex;align-items:baseline;gap:8px}
-.run-commit > summary::-webkit-details-marker{display:none}
+.run-commits{padding-left:var(--s-lg)}
+.run-commit-head{display:flex;align-items:baseline;gap:8px;margin-bottom:var(--s-sm);flex-wrap:wrap}
 .run-commit-sha{font:600 13px var(--mono);color:var(--muted)}
 .run-commit-sha a{color:inherit;text-decoration:none}
 .run-commit-sha a:hover{text-decoration:underline}
 .run-commit-msg{color:var(--body-strong);overflow-wrap:anywhere}
-.run-workflows{margin-top:10px;padding-left:var(--s-md);border-left:1px solid var(--hairline)}
-.run-wf-head{margin-bottom:4px}
-.run-wf-head b{font-size:14px}
-.run-wf + .run-wf{margin-top:var(--s-md)}
+.run-workflows{padding-left:var(--s-md)}
+.run-wf{background:var(--surface-soft);border:1px solid var(--hairline);border-radius:var(--r-md);padding:var(--s-sm) var(--s-md)}
+.run-wf-head{margin-bottom:6px}
+.run-wf-head b{font-size:13px}
 
 /* states */
 .state{display:grid;place-items:center;text-align:center;gap:var(--s-md);padding:var(--s-xxl) var(--s-lg)}
