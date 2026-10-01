@@ -1356,6 +1356,7 @@ cmd_upgrade() {
 	install_libdir "$new"
 	resolve_quiet
 	install_units 0 0 0 0 "$new" || true
+	unit_installed "$IMAGE_SEED_TIMER" && as_root systemctl enable --now "$IMAGE_SEED_TIMER"
 	as_root systemctl start "$DAEMON_UNIT"
 	if health_check; then
 		log_ok "upgraded to $newver (previous binaries kept as .prev; '$0 rollback-binary' reverts)"
