@@ -1,0 +1,18 @@
+# Rendered by lantern.sh from
+# deploy/systemd/lantern-image-seed-populate.service.tmpl.
+# (Re)builds the shared, read-only pool of pre-pulled base-image layers that
+# internal/cache seeds every freshly created cache lease's docker/
+# data-root from (cache.sharedImages, ADR-019). Unconditionally installed,
+# like lantern-package-cache-prune.service: the script itself no-ops
+# instantly when cache.sharedImages.images is empty (the default, fully
+# opt-in), so there is nothing to gate at the unit level.
+[Unit]
+Description=Lantern shared base-image layer pool populate
+Documentation=file://@@LIBDIR@@/docs/operations.md
+Requires=docker.service
+After=docker.service
+ConditionPathExists=@@DATA_DIR@@
+
+[Service]
+Type=oneshot
+ExecStart=@@LIBDIR@@/deploy/scripts/populate-shared-image-store.sh @@DATA_DIR@@ @@RUNNER_IMAGE@@ @@SHARED_IMAGES_MAX_BYTES@@ @@DOCKER@@ @@SHARED_IMAGES_LIST@@

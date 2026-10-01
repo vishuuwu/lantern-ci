@@ -151,6 +151,16 @@ type resolvedSummary struct {
 	ConsoleAddr     string   `json:"consoleAddr"`    // "" = disabled
 	ConsoleKey      string   `json:"consoleKeyFile"` // path, never the key
 	Instance        string   `json:"instance"`
+	// SharedImages* (ADR-019) are read directly from this summary by
+	// render.sh, unlike packageCache's fields (not part of this summary):
+	// the image list can't be hand-parsed out of YAML by the bash fallback
+	// resolver the way packageCache's scalar fields are, so it is only
+	// ever available once lanternd itself can be run to resolve it.
+	SharedImagesEnabled                bool     `json:"sharedImagesEnabled"`
+	SharedImagesImages                 []string `json:"sharedImagesImages"`
+	SharedImagesMaxBytes               int64    `json:"sharedImagesMaxBytes"`
+	SharedImagesRefreshIntervalSeconds float64  `json:"sharedImagesRefreshIntervalSeconds"`
+	SharedImagesDir                    string   `json:"sharedImagesDir"`
 }
 
 func summarize(r resolved) resolvedSummary {
@@ -171,13 +181,20 @@ func summarize(r resolved) resolvedSummary {
 		NpmMirror: c.Runner.NpmMirror, PipMirror: c.Runner.PipMirror,
 		Quota: c.Disk.Quota, Warnings: r.warnings,
 		ConsoleAddr: c.Console.Addr, ConsoleKey: c.Console.KeyFile,
-		Instance: c.Instance,
+		Instance:            c.Instance,
+		SharedImagesEnabled: c.Cache.SharedImages.Enabled, SharedImagesMaxBytes: c.Cache.SharedImages.MaxBytes,
+		SharedImagesRefreshIntervalSeconds: c.Cache.SharedImages.RefreshInterval.Seconds(),
+		SharedImagesDir:                    c.Cache.SharedImages.Dir,
 	}
 	for name := range c.Profiles {
 		s.Profiles = append(s.Profiles, name)
 	}
 	if s.Warnings == nil {
 		s.Warnings = []string{}
+	}
+	s.SharedImagesImages = append([]string(nil), c.Cache.SharedImages.Images...)
+	if s.SharedImagesImages == nil {
+		s.SharedImagesImages = []string{}
 	}
 	return s
 }

@@ -39,14 +39,50 @@ The contracts are **frozen**. If you really need a change, make the smallest *ad
      meta/    -> /lantern        (phase file, written by the entrypoint)
   cache/<repoName>/<leaseID>/    one per lease, quota = the repo's cache max bytes
                                  (the repo total is kept by evicting LRU free leases)
-     docker/     -> /var/lib/docker
+     docker/     -> /var/lib/docker (seeded from shared-image-store/ when
+                    cache.sharedImages.enabled, see below; ADR-019)
      toolcache/  -> /opt/hostedtoolcache
      home/       -> /home/runner/.cache
      .lease      JSON: {id, repo, created, lastUsed, inUse, bytes}
+  shared-image-store/            shared, read-only pool of pre-pulled base
+                                  image layers (cache.sharedImages, ADR-019).
+                                  Built by deploy/scripts/populate-shared-
+                                  image-store.sh (lantern-image-seed-populate
+                                  .timer) by running a real, throwaway dockerd
+                                  against a staging dir and pulling the
+                                  configured images, then atomically renamed
+                                  into place. internal/cache copies this
+                                  directory's overlay2/, image/ and
+                                  containerd/ subtrees (whichever exist; a
+                                  data-root's storage layout depends on
+                                  whether dockerd uses the classic overlay2
+                                  graphdriver or containerd-snapshotter
+                                  integration) into every freshly created
+                                  lease's docker/ before any job runs, with
+                                  FICLONE (copy-on-write) where the
+                                  filesystem supports it. Never referenced by
+                                  a job container directly, and never touched
+                                  after population: only internal/cache reads
+                                  it, at lease-creation time, nothing writes
+                                  to it afterward. Absent, empty or disabled
+                                  (the default) is a no-op: leases are
+                                  created exactly as before this existed.
 ```
 - Runner IDs look like `lnt-<repoName, max 20 chars>-<8 hex>`. They are DNS-safe and are also the GitHub runner name.
 
 ## Runner container protocol (executor ⇄ images/runner entrypoint)
+- **No new env var for `cache.sharedImages` (ADR-019):** the shared base-image
+  pool is seeded into a lease's `docker/` directory by `internal/cache` at
+  lease-creation time, before the container that will mount it even exists.
+  There is nothing for the entrypoint or the inner dockerd to be told: a
+  seeded lease's `docker/` is byte-for-byte the same kind of directory an
+  unseeded one is, just pre-populated. (The original design sketch for this
+  feature assumed dockerd's overlay2 graphdriver supports a live,
+  cross-process `additionalimagestores` reference the way containers/storage
+  — Podman's library — does; checked against the actual dockerd binary and
+  confirmed absent: no such storage-opt exists in Docker Engine. Seeding a
+  fresh lease once, instead, needed no runtime cooperation from the
+  entrypoint at all.)
 - **Environment passed in:**
   - `ACTIONS_RUNNER_INPUT_JITCONFIG` (the JIT config; never log it)
   - `LANTERN_RUNNER_ID`

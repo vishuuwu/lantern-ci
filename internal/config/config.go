@@ -163,6 +163,38 @@ type Cache struct {
 	TTL Duration `json:"ttl,omitempty"`
 	// GCInterval default 10m.
 	GCInterval Duration `json:"gcInterval,omitempty"`
+	// SharedImages seeds every freshly created lease's Docker data-root from
+	// a shared, read-only pool of pre-pulled common base-image layers, so
+	// heavy multi-image repos with several concurrent leases don't store N
+	// independent copies of the same base layers (ADR-019). Disabled, and
+	// the pool never populated, by default: zero difference to existing
+	// behaviour unless configured.
+	SharedImages SharedImages `json:"sharedImages,omitempty"`
+}
+
+// SharedImages configures the shared base-image layer pool (ADR-019).
+// Generic, repo-independent infrastructure: the operator lists exactly the
+// image references relevant to their own fleet; nothing here is tailored to
+// any one repository's stack.
+type SharedImages struct {
+	// Enabled turns the feature on. Default false (disabled; leases are
+	// created empty, exactly as before this feature existed).
+	Enabled *bool `json:"enabled,omitempty"`
+	// Images are pulled into the shared store by the
+	// lantern-image-seed-populate timer, e.g. ["ubuntu:24.04", "postgres:17",
+	// "node:22"]. A freshly created cache lease is seeded from whatever is
+	// in the store at that moment; an image added here only benefits leases
+	// created after the next populate run.
+	Images []string `json:"images,omitempty"`
+	// MaxBytes is a sanity cap the populate script logs a warning against
+	// once the store exceeds it (not enforced by lanternd itself), so a
+	// growing image list doesn't silently consume the data volume unnoticed.
+	// Default "10Gi".
+	MaxBytes string `json:"maxBytes,omitempty"`
+	// RefreshInterval: how often the populate timer re-pulls Images (picking
+	// up moved floating tags and any list changes) and rebuilds the store.
+	// Default 24h.
+	RefreshInterval Duration `json:"refreshInterval,omitempty"`
 }
 
 // PackageCache bounds the on-disk storage of the shared npm/bun (Verdaccio)

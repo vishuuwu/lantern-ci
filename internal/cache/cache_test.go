@@ -791,3 +791,110 @@ func TestReusedLeaseGetsCurrentQuota(t *testing.T) {
 	defer q.mu.Unlock()
 	require.Equal(t, int64(40<<30), q.set[again.Path])
 }
+
+// writeStoreFile creates a small file at <store>/<sub>/<rel> with the given
+// content, for building a fake shared image store in tests.
+func writeStoreFile(t *testing.T, store, sub, rel, content string) {
+	t.Helper()
+	p := filepath.Join(store, sub, rel)
+	require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+}
+
+func TestAcquireSeedsFromSharedImageStore(t *testing.T) {
+	store := t.TempDir()
+	writeStoreFile(t, store, "overlay2", "abc123/link", "layer-data")
+	writeStoreFile(t, store, "image", "overlay2/layerdb/sha256/deadbeef/diff", "sha256:deadbeef")
+	writeStoreFile(t, store, "containerd", "daemon/io.containerd.content.v1.content/blobs/sha256/deadbeef", "blob")
+	// containerd metadata is irrelevant to seeding and must not be touched.
+	writeStoreFile(t, store, "containers", "someid/config.v2.json", "not seeded")
+
+	opts := defaultOpts(t.TempDir())
+	opts.SharedImageStore = store
+	s := newStore(t, opts, nil, nil)
+
+	l := acquire(t, s, "repo")
+	for _, want := range []string{
+		filepath.Join(DockerDir, "overlay2", "abc123", "link"),
+		filepath.Join(DockerDir, "image", "overlay2", "layerdb", "sha256", "deadbeef", "diff"),
+		filepath.Join(DockerDir, "containerd", "daemon", "io.containerd.content.v1.content", "blobs", "sha256", "deadbeef"),
+	} {
+		require.FileExists(t, filepath.Join(l.Path, want))
+	}
+	require.NoFileExists(t, filepath.Join(l.Path, DockerDir, "containers", "someid", "config.v2.json"))
+}
+
+func TestAcquireSeedsSymlinksVerbatim(t *testing.T) {
+	store := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(store, "overlay2", "l"), 0o755))
+	writeStoreFile(t, store, "overlay2", "abc123/diff/file", "content")
+	require.NoError(t, os.Symlink("../abc123/diff", filepath.Join(store, "overlay2", "l", "SHORTID")))
+
+	opts := defaultOpts(t.TempDir())
+	opts.SharedImageStore = store
+	s := newStore(t, opts, nil, nil)
+	l := acquire(t, s, "repo")
+
+	link := filepath.Join(l.Path, DockerDir, "overlay2", "l", "SHORTID")
+	target, err := os.Readlink(link)
+	require.NoError(t, err)
+	require.Equal(t, "../abc123/diff", target)
+}
+
+// TestAcquireWithoutSharedImageStoreIsUnaffected is a regression guard:
+// SharedImageStore defaults to "" ("" meaning disabled), and a fresh lease's
+// docker/ directory must stay exactly as empty as it was before this
+// feature existed.
+func TestAcquireWithoutSharedImageStoreIsUnaffected(t *testing.T) {
+	s := newStore(t, defaultOpts(t.TempDir()), nil, nil)
+	l := acquire(t, s, "repo")
+	entries, err := os.ReadDir(filepath.Join(l.Path, DockerDir))
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// TestAcquireSharedImageStoreMissingFailsClosed proves the fail-closed
+// requirement: a configured store that doesn't exist (never populated, or
+// deleted) never fails lease creation, just leaves docker/ empty.
+func TestAcquireSharedImageStoreMissingFailsClosed(t *testing.T) {
+	opts := defaultOpts(t.TempDir())
+	opts.SharedImageStore = filepath.Join(t.TempDir(), "never-populated")
+	s := newStore(t, opts, nil, nil)
+	l, err := s.Acquire(context.Background(), "repo")
+	require.NoError(t, err)
+	require.NotNil(t, l)
+	entries, err := os.ReadDir(filepath.Join(l.Path, DockerDir))
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// TestAcquireSharedImageStorePartialSeedsWhatExists: a store with only some
+// subtrees present (e.g. an interrupted populate run before the first
+// atomic swap) seeds what's there and skips the rest, rather than failing.
+func TestAcquireSharedImageStorePartialSeedsWhatExists(t *testing.T) {
+	store := t.TempDir()
+	writeStoreFile(t, store, "overlay2", "abc123/link", "layer-data")
+
+	opts := defaultOpts(t.TempDir())
+	opts.SharedImageStore = store
+	s := newStore(t, opts, nil, nil)
+	l := acquire(t, s, "repo")
+	require.FileExists(t, filepath.Join(l.Path, DockerDir, "overlay2", "abc123", "link"))
+	require.NoDirExists(t, filepath.Join(l.Path, DockerDir, "image"))
+}
+
+func TestReflinkCopyFileFallsBackAcrossFilesystems(t *testing.T) {
+	// /proc is reliably a different (pseudo) filesystem from a tmp dir, so
+	// FICLONE cannot apply; this exercises the plain-copy fallback path.
+	// /proc/sys/kernel/osrelease, unlike most of /proc, does not change
+	// between reads within a test run.
+	const src = "/proc/sys/kernel/osrelease"
+	want, err := os.ReadFile(src)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "osrelease")
+	require.NoError(t, reflinkCopyFile(src, dst, 0o644))
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}

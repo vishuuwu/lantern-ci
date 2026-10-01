@@ -140,6 +140,23 @@ cache:
   ttl: 168h
   # How often cache garbage collection runs.
   gcInterval: 10m
+  # Shared, read-only pool of pre-pulled common base-image layers (ADR-019),
+  # so heavy multi-image repos with several concurrent leases don't store N
+  # independent copies of the same layers (e.g. ubuntu, postgres, node base
+  # images). Generic, repo-independent: list exactly the image references
+  # relevant to your own fleet. Disabled by default: fully opt-in, zero
+  # difference to the above unless you set enabled: true and list images.
+  sharedImages:
+    enabled: false
+    # images:
+    #   - ubuntu:24.04
+    #   - postgres:17
+    #   - node:22
+    # Sanity cap the populate timer logs a warning against (not enforced).
+    maxBytes: 10Gi
+    # How often the lantern-image-seed-populate timer re-pulls the images
+    # above, picking up moved floating tags and any list changes.
+    refreshInterval: 24h
 
 # Storage caps for the npm/bun and pip pull-through mirrors (runner.npmMirror
 # / pipMirror). Each mirror gets its own budget; neither tool's own

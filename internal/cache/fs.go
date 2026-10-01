@@ -3,11 +3,14 @@ package cache
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // diskUsage returns the bytes allocated under root, counting hard-linked
@@ -49,6 +52,109 @@ func diskUsage(ctx context.Context, root string) (int64, error) {
 		return nil
 	})
 	return total, err
+}
+
+// seedSharedImages populates dockerDir (a freshly created lease's docker/
+// subdirectory) from store, the shared, read-only pool of pre-pulled base
+// image layers populated by the lantern-image-seed-populate maintenance job
+// (cache.sharedImages, ADR-019).
+//
+// Only three subtrees are copied, covering both of dockerd's two on-disk
+// layouts (verified by hand against the actual images/runner image, Docker
+// 29.8.1, which defaults to the second one):
+//   - classic overlay2 graphdriver: overlay2/ (layer contents) plus
+//     image/overlay2/ (the image/layer db);
+//   - containerd-snapshotter integration (images/runner's actual default):
+//     everything -- content-addressable blobs, unpacked snapshots and the
+//     image index alike -- lives under containerd/daemon/ instead, and
+//     overlay2/ does not exist at all.
+//
+// Copying all three and skipping whichever don't exist works unmodified
+// under either mode, present or future. The rest of a data-root
+// (containers/, network/, volumes/, ...) is per-instance runtime state a
+// lease must generate for itself regardless of storage mode.
+//
+// A missing store, or a missing subtree (not yet populated, or populated
+// before this subtree existed), is not an error: whatever is present is
+// copied and the lease is otherwise left exactly as it would be with
+// sharing disabled, so a job always runs, just without the optimisation.
+func seedSharedImages(store, dockerDir string) error {
+	var errs []error
+	for _, sub := range []string{"overlay2", "image", "containerd"} {
+		src := filepath.Join(store, sub)
+		if _, err := os.Lstat(src); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if err := reflinkCopyTree(src, filepath.Join(dockerDir, sub)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// reflinkCopyTree recursively copies src to dst, preserving directory modes
+// and symlinks verbatim (overlay2's "l/" directory is nothing but short
+// symlinks to layer diff directories) and cloning regular files with
+// reflinkCopyFile.
+func reflinkCopyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			return os.MkdirAll(target, info.Mode().Perm()|0o700)
+		case info.Mode()&fs.ModeSymlink != 0:
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		case info.Mode().IsRegular():
+			return reflinkCopyFile(path, target, info.Mode().Perm())
+		default:
+			return nil // sockets, devices etc. never appear in a docker data-root
+		}
+	})
+}
+
+// reflinkCopyFile clones src onto dst with FICLONE (the same copy-on-write
+// ioctl `cp --reflink` uses) when the destination filesystem supports it --
+// Lantern's data volume does (ADR-005, XFS reflink=1), so cloned layer files
+// share disk blocks across every lease seeded from the same store, until one
+// of them is modified. FICLONE failing for any reason (filesystem without
+// reflink support, a cross-device copy, ...) falls back to a plain copy:
+// slower and not deduplicated, but always correct.
+func reflinkCopyFile(src, dst string, perm fs.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if err := unix.IoctlFileClone(int(out.Fd()), int(in.Fd())); err == nil {
+		return nil
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Sync()
 }
 
 // removeTree deletes path like os.RemoveAll, first making directories

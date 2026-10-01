@@ -134,6 +134,10 @@ func serve(ctx context.Context, configPath string) error {
 		logger.Error("executor preflight failed; runners cannot start until this is fixed", "err", err)
 	}
 
+	var sharedImageStore string
+	if cfg.Cache.SharedImages.Enabled {
+		sharedImageStore = cfg.Cache.SharedImages.Dir
+	}
 	cacheStore, err := cache.New(cache.Options{
 		Dir:              cfg.CacheDir,
 		Enabled:          cfg.Cache.Enabled,
@@ -141,6 +145,7 @@ func serve(ctx context.Context, configPath string) error {
 		MaxBytesPerRepo:  cfg.Cache.MaxBytesPerRepo,
 		MaxTotalBytes:    cfg.Cache.MaxTotalBytes,
 		TTL:              cfg.Cache.TTL,
+		SharedImageStore: sharedImageStore,
 	}, quota, nil, logger.With("component", "cache"), reg)
 	if err != nil {
 		return err

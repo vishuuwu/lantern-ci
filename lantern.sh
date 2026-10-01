@@ -47,6 +47,8 @@ readonly NPM_MIRROR_UNIT=lantern-npm-mirror.service
 readonly PIP_MIRROR_UNIT=lantern-pip-mirror.service
 readonly PACKAGE_PRUNE_SERVICE=lantern-package-cache-prune.service
 readonly PACKAGE_PRUNE_TIMER=lantern-package-cache-prune.timer
+readonly IMAGE_SEED_SERVICE=lantern-image-seed-populate.service
+readonly IMAGE_SEED_TIMER=lantern-image-seed-populate.timer
 readonly MANAGED_LABEL=dev.lantern.managed=true
 
 usage() {
@@ -678,6 +680,11 @@ cmd_install() {
 	if ((npm_mirror || pip_mirror)); then
 		as_root systemctl enable --now "$PACKAGE_PRUNE_TIMER"
 	fi
+	# cache.sharedImages (ADR-019) is a lantern.yaml knob, not an install
+	# flag: the timer is always enabled, and populate-shared-image-store.sh
+	# itself no-ops instantly whenever cache.sharedImages.images is empty
+	# (the default), so this is harmless on a host that never configures it.
+	as_root systemctl enable --now "$IMAGE_SEED_TIMER"
 	if unit_active "$DAEMON_UNIT" && ((units_changed)); then
 		log_warn "lanternd is running with the previous unit; apply with: $0 restart (jobs keep running)"
 	fi
@@ -1123,6 +1130,7 @@ cmd_up() {
 	unit_installed "$NPM_MIRROR_UNIT" && as_root systemctl start "$NPM_MIRROR_UNIT"
 	unit_installed "$PIP_MIRROR_UNIT" && as_root systemctl start "$PIP_MIRROR_UNIT"
 	unit_installed "$PACKAGE_PRUNE_TIMER" && as_root systemctl start "$PACKAGE_PRUNE_TIMER"
+	unit_installed "$IMAGE_SEED_TIMER" && as_root systemctl start "$IMAGE_SEED_TIMER"
 	as_root systemctl start "$DAEMON_UNIT"
 	if ! health_check; then
 		show_recent_logs
@@ -1258,7 +1266,7 @@ cmd_status() {
 	resolve_quiet
 	printf '%sLantern %s%s\n' "$C_BOLD" "$(lantern_version)" "$C_RESET"
 	for u in "$DAEMON_UNIT" "${RV[SLICE]}" "$MIRROR_UNIT" "$NPM_MIRROR_UNIT" "$PIP_MIRROR_UNIT" \
-		"$PACKAGE_PRUNE_TIMER" "$EGRESS_UNIT"; do
+		"$PACKAGE_PRUNE_TIMER" "$IMAGE_SEED_TIMER" "$EGRESS_UNIT"; do
 		if [[ "$u" == "$DAEMON_UNIT" || "$u" == "${RV[SLICE]}" ]] || unit_installed "$u"; then
 			st="$(systemctl is-active "$u" 2>/dev/null || true)"
 			case "$st" in
@@ -1436,7 +1444,7 @@ cmd_uninstall() {
 
 	log_step "Removing services"
 	for u in "$DAEMON_UNIT" "$MIRROR_UNIT" "$NPM_MIRROR_UNIT" "$PIP_MIRROR_UNIT" \
-		"$PACKAGE_PRUNE_TIMER" "$PACKAGE_PRUNE_SERVICE" "$EGRESS_UNIT"; do
+		"$PACKAGE_PRUNE_TIMER" "$PACKAGE_PRUNE_SERVICE" "$IMAGE_SEED_TIMER" "$IMAGE_SEED_SERVICE" "$EGRESS_UNIT"; do
 		if unit_installed "$u"; then
 			as_root systemctl disable --now "$u" || true
 			as_root rm -f "$(unit_path "$u")"

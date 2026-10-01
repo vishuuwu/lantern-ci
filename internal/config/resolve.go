@@ -49,6 +49,11 @@ const (
 	defaultMinFreeInodesPct       = 5
 	defaultMaxLeasesPerRepo       = 4
 	defaultMaxBytesPerRepo        = 40 * gi
+	// defaultSharedImagesMaxBytes/RefreshInterval (ADR-019): a sanity cap the
+	// populate script logs against, and how often it re-pulls the
+	// configured image list.
+	defaultSharedImagesMaxBytes        = 10 * gi
+	defaultSharedImagesRefreshInterval = 24 * time.Hour
 	// defaultPackageCacheMaxBytes: per-mirror cap (npm and pip mirrors each
 	// get their own budget of this size), enforced by the prune timer since
 	// this is bounding a shared blob cache, not per-repo job data.
@@ -210,6 +215,23 @@ type ResolvedCache struct {
 	MaxTotalBytes    int64 // 0 = no global cap (data volume size unknown)
 	TTL              time.Duration
 	GCInterval       time.Duration
+	SharedImages     ResolvedSharedImages
+}
+
+// ResolvedSharedImages is the shared base-image layer pool (ADR-019).
+type ResolvedSharedImages struct {
+	Enabled bool
+	Images  []string
+	// MaxBytes is a sanity cap the populate script logs against; lanternd
+	// itself does not enforce it.
+	MaxBytes        int64
+	RefreshInterval time.Duration
+	// Dir is <DataDir>/shared-image-store, the populate script's target and
+	// the directory internal/cache seeds fresh leases from. Set even when
+	// Enabled is false, so deploy/scripts/render.sh always has one value to
+	// template into the (unconditionally installed, config-gated) populate
+	// timer.
+	Dir string
 }
 
 // ResolvedPackageCache bounds each package mirror's (npm/bun, pip) on-disk
@@ -324,7 +346,7 @@ func (r *resolver) resolve() Resolved {
 	out.Resources = r.resources()
 	out.Disk = r.disk()
 	out.Runner = r.runner()
-	out.Cache = r.cache()
+	out.Cache = r.cache(out.DataDir)
 	out.PackageCache = r.packageCache()
 	out.Profiles = r.profiles(out.Resources, out.Runner.MaxJobDuration)
 	out.Breaker = ResolvedBreaker{Threshold: orInt(c.Breaker.Threshold, defaultBreakerThreshold), Backoff: slices.Clone(defaultBackoff)}
@@ -547,7 +569,7 @@ func (r *resolver) runner() ResolvedRunner {
 	return out
 }
 
-func (r *resolver) cache() ResolvedCache {
+func (r *resolver) cache(dataDir string) ResolvedCache {
 	c := r.cfg.Cache
 	out := ResolvedCache{
 		Enabled:          c.Enabled == nil || *c.Enabled,
@@ -563,6 +585,24 @@ func (r *resolver) cache() ResolvedCache {
 		out.MaxTotalBytes = r.facts.DataDirBytes / 2
 	case out.Enabled:
 		r.warn("data volume size unknown; cache.maxTotalBytes is unlimited (only per-repo caps and disk thresholds apply)")
+	}
+	out.SharedImages = r.sharedImages(c.SharedImages, dataDir)
+	return out
+}
+
+// sharedImages resolves cache.sharedImages (ADR-019). Dir is always set
+// (even disabled) so the installer can template the populate timer
+// unconditionally; the timer's script is what actually no-ops when disabled.
+func (r *resolver) sharedImages(c SharedImages, dataDir string) ResolvedSharedImages {
+	out := ResolvedSharedImages{
+		Enabled:         c.Enabled != nil && *c.Enabled,
+		Images:          slices.Clone(c.Images),
+		MaxBytes:        r.bytes(c.MaxBytes, defaultSharedImagesMaxBytes),
+		RefreshInterval: orDur(c.RefreshInterval, defaultSharedImagesRefreshInterval),
+		Dir:             filepath.Join(dataDir, "shared-image-store"),
+	}
+	if out.Enabled && len(out.Images) == 0 {
+		r.warn("cache.sharedImages.enabled is true but cache.sharedImages.images is empty; nothing will be pre-seeded")
 	}
 	return out
 }

@@ -1,0 +1,13 @@
+# Rendered by lantern.sh from
+# deploy/systemd/lantern-image-seed-populate.timer.tmpl.
+[Unit]
+Description=Periodic Lantern shared base-image layer pool populate
+
+[Timer]
+OnBootSec=10m
+OnUnitActiveSec=@@SHARED_IMAGES_REFRESH_INTERVAL@@
+AccuracySec=5m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

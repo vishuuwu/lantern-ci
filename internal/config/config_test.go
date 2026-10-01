@@ -118,6 +118,35 @@ func TestValidateRejectsBadPackageCache(t *testing.T) {
 	require.ErrorContains(t, err, "packageCache.pruneInterval")
 }
 
+func TestValidateRejectsBadSharedImages(t *testing.T) {
+	err := Config{Cache: Cache{SharedImages: SharedImages{
+		Images: []string{"ubuntu:24.04", "", "node 22"}, MaxBytes: "not-a-size", RefreshInterval: Duration{-time.Hour},
+	}}}.Validate()
+	require.ErrorContains(t, err, "cache.sharedImages.images[1]: empty image reference")
+	require.ErrorContains(t, err, `cache.sharedImages.images[2]: "node 22" must not contain whitespace`)
+	require.ErrorContains(t, err, "cache.sharedImages.maxBytes")
+	require.ErrorContains(t, err, "cache.sharedImages.refreshInterval")
+}
+
+func TestResolveSharedImagesDisabledByDefault(t *testing.T) {
+	r, warnings, err := Resolve(Config{Cache: Cache{SharedImages: SharedImages{Images: []string{"ubuntu:24.04"}}}}, hostFacts())
+	require.NoError(t, err)
+	require.Empty(t, warnings)
+	require.False(t, r.Cache.SharedImages.Enabled)
+	// Listing images without enabling is not an error: Dir/defaults still
+	// resolve so an operator can stage the list ahead of flipping enabled.
+	require.Equal(t, []string{"ubuntu:24.04"}, r.Cache.SharedImages.Images)
+}
+
+func TestResolveSharedImagesEnabledWithNoImagesWarns(t *testing.T) {
+	enabled := true
+	r, warnings, err := Resolve(Config{Cache: Cache{SharedImages: SharedImages{Enabled: &enabled}}}, hostFacts())
+	require.NoError(t, err)
+	require.True(t, r.Cache.SharedImages.Enabled)
+	require.Len(t, warnings, 1)
+	require.Contains(t, warnings[0], "cache.sharedImages.images is empty")
+}
+
 func TestResolveDefaults(t *testing.T) {
 	r, warnings, err := Resolve(Config{}, hostFacts())
 	require.NoError(t, err)
@@ -153,7 +182,10 @@ func TestResolveDefaults(t *testing.T) {
 	require.Equal(t, 6*time.Hour, r.Runner.MaxJobDuration)
 	require.Equal(t, 15*time.Minute, r.Runner.IdleTimeout)
 	require.Equal(t, 30*time.Second, r.Runner.StopGrace)
-	require.Equal(t, ResolvedCache{Enabled: true, MaxLeasesPerRepo: 4, MaxBytesPerRepo: 40 << 30, MaxTotalBytes: 100 << 30, TTL: 168 * time.Hour, GCInterval: 10 * time.Minute}, r.Cache)
+	require.Equal(t, ResolvedCache{
+		Enabled: true, MaxLeasesPerRepo: 4, MaxBytesPerRepo: 40 << 30, MaxTotalBytes: 100 << 30, TTL: 168 * time.Hour, GCInterval: 10 * time.Minute,
+		SharedImages: ResolvedSharedImages{MaxBytes: 10 << 30, RefreshInterval: 24 * time.Hour, Dir: "/var/lib/lantern/shared-image-store"},
+	}, r.Cache)
 	require.Empty(t, r.Runner.NpmMirror)
 	require.Empty(t, r.Runner.PipMirror)
 	require.Equal(t, ResolvedPackageCache{MaxBytes: 20 << 30, PruneInterval: 15 * time.Minute}, r.PackageCache)
@@ -167,16 +199,18 @@ func TestResolveDefaults(t *testing.T) {
 }
 
 func TestResolveExplicit(t *testing.T) {
-	disabled := false
+	disabled, enabled := false, true
 	cfg := Config{
-		DataDir:      "/data/ci/",
-		StateDB:      "/var/db/lantern.db",
-		MetricsAddr:  "off",
-		LogLevel:     "debug",
-		Resources:    Resources{CPUs: "9,4-8", MemoryBudget: "10Gi", MemoryMax: "12Gi", MaxCPUPressure: 50, MaxIOPressure: -1},
-		Disk:         Disk{Quota: "none", MinFree: "5G"},
-		Runner:       Runner{Runtime: "none", MaxJobDuration: Duration{time.Hour}, NpmMirror: "http://lantern-npm-mirror:4873", PipMirror: "http://lantern-pip-mirror:3141/root/pypi/+simple/"},
-		Cache:        Cache{Enabled: &disabled, MaxTotalBytes: "30Gi"},
+		DataDir:     "/data/ci/",
+		StateDB:     "/var/db/lantern.db",
+		MetricsAddr: "off",
+		LogLevel:    "debug",
+		Resources:   Resources{CPUs: "9,4-8", MemoryBudget: "10Gi", MemoryMax: "12Gi", MaxCPUPressure: 50, MaxIOPressure: -1},
+		Disk:        Disk{Quota: "none", MinFree: "5G"},
+		Runner:      Runner{Runtime: "none", MaxJobDuration: Duration{time.Hour}, NpmMirror: "http://lantern-npm-mirror:4873", PipMirror: "http://lantern-pip-mirror:3141/root/pypi/+simple/"},
+		Cache: Cache{Enabled: &disabled, MaxTotalBytes: "30Gi", SharedImages: SharedImages{
+			Enabled: &enabled, Images: []string{"ubuntu:24.04", "postgres:17"}, MaxBytes: "8Gi", RefreshInterval: Duration{6 * time.Hour},
+		}},
 		PackageCache: PackageCache{MaxBytes: "5Gi", PruneInterval: Duration{30 * time.Minute}},
 		Breaker:      Breaker{Threshold: 5, Backoff: []Duration{{time.Second}}},
 		Defaults:     RepoDefaults{Labels: []string{"self-hosted", "ci"}, Profile: "light"},
@@ -203,6 +237,10 @@ func TestResolveExplicit(t *testing.T) {
 	require.Equal(t, ResolvedPackageCache{MaxBytes: 5 << 30, PruneInterval: 30 * time.Minute}, r.PackageCache)
 	require.False(t, r.Cache.Enabled)
 	require.Equal(t, int64(30<<30), r.Cache.MaxTotalBytes)
+	require.Equal(t, ResolvedSharedImages{
+		Enabled: true, Images: []string{"ubuntu:24.04", "postgres:17"}, MaxBytes: 8 << 30, RefreshInterval: 6 * time.Hour,
+		Dir: "/data/ci/shared-image-store",
+	}, r.Cache.SharedImages)
 	require.Equal(t, 5, r.Breaker.Threshold)
 	require.Equal(t, []time.Duration{time.Second}, r.Breaker.Backoff)
 	require.Equal(t, []string{"self-hosted", "ci"}, r.Defaults.Labels)

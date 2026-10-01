@@ -177,6 +177,14 @@ _resolve_with_lanternd() {
 		expr="${q[$k]}"
 		RV[$k]="$(jq -r "($expr) // empty | tostring" <<<"$json")"
 	done
+	# cache.sharedImages.images is a list, so it needs its own jq query
+	# rather than the generic scalar "tostring" above: a disabled feature
+	# renders an empty list regardless of what's configured, so the
+	# populate script (which no-ops on an empty list either way) never
+	# spends bandwidth pulling images nobody can use yet.
+	RV[SHARED_IMAGES_LIST]="$(jq -r 'if .sharedImagesEnabled then (.sharedImagesImages // []) else [] end | join(" ")' <<<"$json")"
+	RV[SHARED_IMAGES_MAX_BYTES]="$(jq -r '(.sharedImagesMaxBytes // empty) | tostring' <<<"$json")"
+	RV[SHARED_IMAGES_REFRESH_INTERVAL]="$(jq -r '(.sharedImagesRefreshIntervalSeconds // empty) | floor | tostring' <<<"$json")"
 	RV[RESOLVED_BY]="lanternd"
 }
 
@@ -265,6 +273,13 @@ resolve_config() {
 	: "${RV[NETWORK]:=lantern}"
 	: "${RV[INSTANCE]:=default}"
 	: "${RV[RUNNER_IMAGE]:=$LANTERN_RUNNER_IMAGE}"
+	# cache.sharedImages (ADR-019): only resolved via lanternd above (the
+	# image list can't be hand-parsed out of YAML the way packageCache's
+	# scalar fields below are); before lanternd is built, this matches the
+	# Go default of "disabled, nothing configured".
+	: "${RV[SHARED_IMAGES_LIST]:=}"
+	: "${RV[SHARED_IMAGES_MAX_BYTES]:=10737418240}"
+	: "${RV[SHARED_IMAGES_REFRESH_INTERVAL]:=86400}"
 
 	budget="$(to_bytes "${RV[MEMORY_BUDGET]}")" || die "cannot parse memoryBudget '${RV[MEMORY_BUDGET]}'"
 	if [[ -n "${RV[MEMORY_MAX]:-}" ]]; then

@@ -54,6 +54,14 @@ type Options struct {
 	MaxTotalBytes int64
 	// TTL deletes leases unused for longer than this.
 	TTL time.Duration
+	// SharedImageStore, when non-empty, seeds every freshly created lease's
+	// docker/ data-root from this directory: a shared, read-only pool of
+	// pre-pulled common base-image layers populated by the
+	// lantern-image-seed-populate maintenance job (cache.sharedImages,
+	// ADR-019). "" (the default) disables seeding: leases are created empty,
+	// exactly as before this feature existed. A missing or not-yet-populated
+	// store is not an error; it is treated the same as "".
+	SharedImageStore string
 }
 
 // RepoLimits override Options for one repository (from its spec.cache).
@@ -380,6 +388,13 @@ func (s *Store) create(repo string) (*entry, error) {
 				return nil, nil
 			}
 			e.quota = true
+		}
+	}
+	if s.opts.SharedImageStore != "" {
+		if err := seedSharedImages(s.opts.SharedImageStore, filepath.Join(path, DockerDir)); err != nil {
+			// Never fail the lease over this: it just runs exactly as it
+			// would with sharing disabled, pulling whatever wasn't seeded.
+			s.log.Warn("cannot seed lease from the shared image store; it will pull images normally", "repo", repo, "lease", id, "err", err)
 		}
 	}
 	now := s.clock.Now()

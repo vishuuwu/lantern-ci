@@ -175,6 +175,17 @@ func (c Config) Validate() error {
 	nonNeg("cache.ttl", c.Cache.TTL)
 	nonNeg("cache.gcInterval", c.Cache.GCInterval)
 
+	size("cache.sharedImages.maxBytes", c.Cache.SharedImages.MaxBytes)
+	nonNeg("cache.sharedImages.refreshInterval", c.Cache.SharedImages.RefreshInterval)
+	for i, img := range c.Cache.SharedImages.Images {
+		switch {
+		case strings.TrimSpace(img) == "":
+			fail("cache.sharedImages.images[%d]: empty image reference", i)
+		case strings.ContainsAny(img, " \t\n"):
+			fail("cache.sharedImages.images[%d]: %q must not contain whitespace", i, img)
+		}
+	}
+
 	size("packageCache.maxBytes", c.PackageCache.MaxBytes)
 	nonNeg("packageCache.pruneInterval", c.PackageCache.PruneInterval)
 
