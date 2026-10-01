@@ -58,6 +58,7 @@ func (s *scaler) HandleJobStarted(_ context.Context, j *scaleset.JobStarted) err
 		r.jobID = j.JobID
 		r.jobName = j.JobDisplayName
 		r.workflowRef = j.JobWorkflowRef
+		r.workflowRunID = j.WorkflowRunID
 		r.jobStartedAt = now
 	}
 	rs.status.LastJobAt = &now

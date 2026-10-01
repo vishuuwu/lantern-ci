@@ -266,7 +266,36 @@ type GitHub interface {
 	DispatchWorkflow(ctx context.Context, workflow, ref string) (runID int64, err error)
 	ListRunners(ctx context.Context) ([]GitHubRunner, error)
 	DeleteRunner(ctx context.Context, id int64) error
+	// GetWorkflowRun fetches GET /repos/{o}/{r}/actions/runs/{runID}: the
+	// commit, branch, PR and status context a scaleset job message does not
+	// carry. Callers should cache the result; it is one call per run id, not
+	// per job.
+	GetWorkflowRun(ctx context.Context, runID int64) (WorkflowRun, error)
 }
+
+// WorkflowRun is the human context of a GitHub Actions run, resolved from
+// GET /repos/{o}/{r}/actions/runs/{runID}. The console's run grouping (PR/
+// branch/scheduled → commit → run → job) is built from this plus the
+// RunnerRecords that reference the same WorkflowRunID.
+type WorkflowRun struct {
+	RunID         int64     `json:"runID"`
+	HeadSHA       string    `json:"headSHA"`
+	HeadBranch    string    `json:"headBranch"`
+	PRNumber      int       `json:"prNumber,omitempty"`
+	PRTitle       string    `json:"prTitle,omitempty"`
+	PRURL         string    `json:"prURL,omitempty"`
+	CommitMessage string    `json:"commitMessage"` // first line only
+	Event         string    `json:"event"`         // "push" | "pull_request" | "schedule" | "workflow_dispatch" | ...
+	DisplayTitle  string    `json:"displayTitle"`
+	HTMLURL       string    `json:"htmlURL"`
+	Status        string    `json:"status"`               // queued | in_progress | completed
+	Conclusion    string    `json:"conclusion,omitempty"` // success | failure | cancelled | skipped | ... ("" until completed)
+	FetchedAt     time.Time `json:"fetchedAt"`
+}
+
+// Terminal reports whether this run has reached a final status, so a cache
+// entry never needs to be refreshed again.
+func (w WorkflowRun) Terminal() bool { return w.Status == "completed" }
 
 type RepoInfo struct {
 	FullName      string `json:"fullName"`
@@ -368,29 +397,26 @@ var ErrConflict = errors.New("conflict")
 var ErrInvalid = errors.New("invalid")
 
 type RunnerRecord struct {
-	ID          string     `json:"id"`
-	RepoName    string     `json:"repoName"`
-	ContainerID string     `json:"containerID,omitempty"`
-	LeaseID     string     `json:"leaseID,omitempty"`
-	TicketMem   int64      `json:"ticketMem"`
-	State       string     `json:"state"` // starting|idle|busy|done|failed
-	JobID       string     `json:"jobID,omitempty"`
-	JobName     string     `json:"jobName,omitempty"`
-	WorkflowRef string     `json:"workflowRef,omitempty"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	StartedAt   *time.Time `json:"startedAt,omitempty"`
-	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
-	ExitCode    *int       `json:"exitCode,omitempty"`
-	Infra       bool       `json:"infra"`
-	Reason      string     `json:"reason,omitempty"`
-	// JobResult is GitHub's lower-cased conclusion from JobCompleted
-	// ("succeeded", "failed", "canceled", "skipped", ...); "" until the
-	// completion arrives.
-	JobResult  string `json:"jobResult,omitempty"`
-	MemoryPeak int64  `json:"memoryPeak,omitempty"`
-	// MemoryPeakResident excludes page cache; reservations are learned from it.
-	MemoryPeakResident int64 `json:"memoryPeakResident,omitempty"`
-	OOMKilled          bool  `json:"oomKilled,omitempty"`
+	ID                 string     `json:"id"`
+	RepoName           string     `json:"repoName"`
+	ContainerID        string     `json:"containerID,omitempty"`
+	LeaseID            string     `json:"leaseID,omitempty"`
+	TicketMem          int64      `json:"ticketMem"`
+	State              string     `json:"state"` // starting|idle|busy|done|failed
+	JobID              string     `json:"jobID,omitempty"`
+	JobName            string     `json:"jobName,omitempty"`
+	WorkflowRef        string     `json:"workflowRef,omitempty"`
+	CreatedAt          time.Time  `json:"createdAt"`
+	StartedAt          *time.Time `json:"startedAt,omitempty"`
+	FinishedAt         *time.Time `json:"finishedAt,omitempty"`
+	ExitCode           *int       `json:"exitCode,omitempty"`
+	Infra              bool       `json:"infra"`
+	Reason             string     `json:"reason,omitempty"`
+	JobResult          string     `json:"jobResult,omitempty"`
+	WorkflowRunID      int64      `json:"workflowRunID,omitempty"`
+	MemoryPeak         int64      `json:"memoryPeak,omitempty"`
+	MemoryPeakResident int64      `json:"memoryPeakResident,omitempty"`
+	OOMKilled          bool       `json:"oomKilled,omitempty"`
 }
 
 type EventType string
@@ -471,6 +497,12 @@ type ConsoleControl interface {
 	RepoRunners(ctx context.Context, name string, limit int) ([]RunnerRecord, error)
 	// PatchJobs replaces spec.jobs.
 	PatchJobs(ctx context.Context, name string, jobs v1alpha1.JobsSpec) (v1alpha1.Repository, error)
+	// WorkflowRuns resolves whatever metadata is already cached for runIDs
+	// (deduplicated, 0 ignored) and returns it keyed by run id; a run not in
+	// the result has not been fetched yet (never blocks on GitHub) but a
+	// fetch for it is enqueued in the background, bounded, and the next call
+	// after it lands will include it.
+	WorkflowRuns(ctx context.Context, name string, runIDs []int64) (map[int64]WorkflowRun, error)
 }
 
 // PreviewRequest is a dry-run onboarding request.

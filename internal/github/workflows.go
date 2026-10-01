@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fastcode/lantern/internal/core"
 )
 
 const (
@@ -143,6 +146,55 @@ func (c *Client) DispatchWorkflow(ctx context.Context, workflow, ref string) (in
 		}
 	}
 	return 0, nil
+}
+
+// GetWorkflowRun fetches GET /repos/{o}/{r}/actions/runs/{runID}: the commit,
+// branch, pull request and status context a scaleset job message does not
+// carry. Only the first line of the commit message is kept.
+func (c *Client) GetWorkflowRun(ctx context.Context, runID int64) (core.WorkflowRun, error) {
+	if runID == 0 {
+		return core.WorkflowRun{}, errors.New("github: get workflow run: run id is 0")
+	}
+	var run struct {
+		HeadSHA      string `json:"head_sha"`
+		HeadBranch   string `json:"head_branch"`
+		Event        string `json:"event"`
+		DisplayTitle string `json:"display_title"`
+		HTMLURL      string `json:"html_url"`
+		Status       string `json:"status"`
+		Conclusion   string `json:"conclusion"`
+		HeadCommit   struct {
+			Message string `json:"message"`
+		} `json:"head_commit"`
+		PullRequests []struct {
+			Number int    `json:"number"`
+			URL    string `json:"url"` // API URL; html_url is not sent per-PR
+		} `json:"pull_requests"`
+	}
+	path := c.repoPath("/actions/runs/" + strconv.FormatInt(runID, 10))
+	if _, err := c.getJSON(ctx, path, &run); err != nil {
+		return core.WorkflowRun{}, fmt.Errorf("get workflow run %d: %w", runID, err)
+	}
+	out := core.WorkflowRun{
+		RunID: runID, HeadSHA: run.HeadSHA, HeadBranch: run.HeadBranch,
+		CommitMessage: firstLine(run.HeadCommit.Message), Event: run.Event,
+		DisplayTitle: run.DisplayTitle, HTMLURL: run.HTMLURL,
+		Status: run.Status, Conclusion: run.Conclusion, FetchedAt: c.now(),
+	}
+	if len(run.PullRequests) > 0 {
+		pr := run.PullRequests[0]
+		out.PRNumber = pr.Number
+		out.PRTitle = run.DisplayTitle // GitHub's run listing/display title is the PR title for pull_request events
+		out.PRURL = fmt.Sprintf("https://github.com/%s/%s/pull/%d", c.owner, c.name, pr.Number)
+	}
+	return out, nil
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
 }
 
 func (c *Client) findDispatchedRun(ctx context.Context, wfPath, ref string, since time.Time) (int64, error) {

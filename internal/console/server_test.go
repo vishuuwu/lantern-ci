@@ -314,6 +314,37 @@ func TestCreateRepository(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
+func TestRepoRunsRoute(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	_, err := e.fake.Apply(ctx, v1alpha1.Repository{Metadata: v1alpha1.ObjectMeta{Name: "app"}, Spec: v1alpha1.RepositorySpec{GitHub: "acme/app", CredentialRef: "app-token"}})
+	require.NoError(t, err)
+	now := e.clock()
+	e.fake.runners = []core.RunnerRecord{
+		{ID: "r1", RepoName: "app", State: "done", CreatedAt: now, JobName: "tests", WorkflowRef: "acme/app/.github/workflows/ci.yml@refs/pull/9/merge", WorkflowRunID: 100},
+		{ID: "r2", RepoName: "app", State: "idle", CreatedAt: now.Add(-time.Minute)},                         // no job yet: no run id
+		{ID: "r3", RepoName: "app", State: "busy", CreatedAt: now.Add(-2 * time.Minute), WorkflowRunID: 200}, // run id not resolved yet
+	}
+	e.fake.runs = map[int64]core.WorkflowRun{
+		100: {RunID: 100, HeadSHA: "abcdef1234567890", HeadBranch: "fix", PRNumber: 9, PRTitle: "Fix the thing",
+			PRURL: "https://github.com/acme/app/pull/9", Event: "pull_request", CommitMessage: "Fix the thing",
+			HTMLURL: "https://github.com/acme/app/actions/runs/100", Status: "completed", Conclusion: "success"},
+	}
+
+	rec := e.do(http.MethodGet, "/api/repositories/app/runs", "", e.authedGet()...)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var tree RunsTree
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &tree))
+	require.Len(t, tree.Groups, 1)
+	require.Equal(t, "pr", tree.Groups[0].Kind)
+	require.Equal(t, 9, tree.Groups[0].PRNumber)
+	require.Len(t, tree.Groups[0].Commits, 1)
+	require.Equal(t, "ci.yml", tree.Groups[0].Commits[0].Runs[0].Workflow)
+	require.Len(t, tree.Ungrouped, 2, "no job yet, and an unresolved run id, both fall back flat")
+
+	require.Equal(t, http.StatusNotFound, e.do(http.MethodGet, "/api/repositories/nope/runs", "", e.authedGet()...).Code)
+}
+
 func TestRepositoryRoutes(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()

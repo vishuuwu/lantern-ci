@@ -89,10 +89,52 @@ All routes are under `/api`, and all are JSON. Errors use `{"error": "...", "cod
 | `POST /api/repositories/{name}/cache/purge` | yes | clear the cache |
 | `DELETE /api/repositories/{name}` | yes | delete |
 | `GET /api/repositories/{name}/runners?limit=50` | yes | `[]RunnerRecord` (newest first; includes finished) |
+| `GET /api/repositories/{name}/runs?limit=50` | yes | The Runs tab's pre-grouped tree. See below. |
 | `GET /api/repositories/{name}/events?limit=50` | yes | `[]Event` |
 | `GET /api/runners` | yes | active runners, all repos |
 | `GET /api/events?limit=50` | yes | all events |
 | `GET /api/credentials` | yes | `[]string` refs |
+
+### Runs tab grouping (`GET /api/repositories/{name}/runs`)
+
+The flat job list has no human context (no commit, PR, branch or run grouping). This endpoint returns the tree the Runs tab renders directly, grouped server-side: **PR (or branch, or Scheduled/Manual) → commit → workflow run → job**.
+
+```json
+{
+  "groups": [
+    {
+      "kind": "pr",
+      "key": "pr-9",
+      "title": "Fix the flaky test",
+      "branch": "fix-flaky",
+      "prNumber": 9,
+      "url": "https://github.com/o/r/pull/9",
+      "expanded": true,
+      "commits": [
+        {
+          "sha": "cccccc1", "fullSHA": "cccccc1111111111...",
+          "message": "Address review comments",
+          "url": "https://github.com/o/r/commit/cccccc1111111111...",
+          "expanded": true,
+          "runs": [
+            {
+              "runID": 100, "workflow": "ci.yml", "status": "completed", "conclusion": "success",
+              "url": "https://github.com/o/r/actions/runs/100",
+              "jobs": [ /* RunnerRecord, exactly as /runners today */ ]
+            }
+          ]
+        }
+      ],
+      "moreCommits": 0
+    }
+  ],
+  "ungrouped": [ /* RunnerRecord with no job yet, or a run id not resolved yet */ ]
+}
+```
+
+`kind` is `pr` (a `pull_request*` event with a PR number), `branch` (a `push` to a named branch), `scheduled` (`schedule`, or any other event with no branch), or `manual` (`workflow_dispatch`). Only the most recently active group, and each group's newest commit, default `expanded: true`; everything else defaults collapsed. A group's commits beyond 8 collapse into `moreCommits`. `ungrouped` is the fallback: a job whose runner has no `workflowRunID` yet (no job assigned), or whose run id has no resolved metadata yet — never a blank gap, never a blocked request.
+
+**Where the grouping data comes from:** a scaleset job message carries `WorkflowRunID`/`JobWorkflowRef`/`JobDisplayName` but not the commit, branch, PR or run status. `internal/controller` now persists `WorkflowRunID` on `RunnerRecord` (from `JobStarted`) and resolves the rest lazily via `core.GitHub.GetWorkflowRun` (`GET /repos/{o}/{r}/actions/runs/{id}`), one call per distinct run id, cached in the `workflow_runs` table keyed by `(repo, run_id)`. A terminal run (`status: completed`) is cached forever; a non-terminal one is re-enqueued on the next `WorkflowRuns` call. Fetches run on a small bounded worker pool (4 workers, 256-deep queue, dropped and retried later if full) so a burst of unresolved runs can never turn into an unbounded burst of GitHub requests, and the console never blocks on GitHub's latency inside a request.
 
 Socket API additions, for lanternctl: `GET /v1/console/key` and `POST /v1/console/key/rotate`.
 

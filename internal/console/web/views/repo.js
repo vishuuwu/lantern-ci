@@ -3,9 +3,10 @@ import { h, replace, uid } from '../lib/dom.js';
 import { api } from '../lib/api.js';
 import { renderChecks } from '../lib/checks.js';
 import { createJobSelector, newJobsCard, summaryParts } from '../lib/jobs.js';
-import { between, bytes, clock, duration, expiry, parseTime, relative, workflowFile } from '../lib/format.js';
-import { announce, banner, busy, confirmDialog, errorState, jobCounts, jobResultPill, loading, phasePill, pill, tokenNeedsYou } from '../lib/ui.js';
-import { eventsSection, preview } from '../lib/events.js';
+import { bytes, clock, expiry, relative } from '../lib/format.js';
+import { announce, banner, busy, confirmDialog, errorState, jobCounts, loading, phasePill, pill, tokenNeedsYou } from '../lib/ui.js';
+import { eventsSection } from '../lib/events.js';
+import { createRunsTree } from '../lib/runs.js';
 
 const TABS = [
   ['runs', 'Runs'],
@@ -141,28 +142,31 @@ export async function mount(root, ctx) {
   }
 
   let panelSeq = 0;
-  // The Events card is built once and kept across polls and tab switches,
-  // so its filter, page size and open details survive a refresh.
+  // The Events and Runs cards are built once and kept across polls and tab
+  // switches, so their filters, page sizes and open/collapsed state survive
+  // a refresh.
   const events = eventsSection((limit) => api.repoEvents(name, limit));
-  const runsTop = h('div');
+  const runsTree = createRunsTree((limit) => api.repoRuns(name, limit), {
+    emptyHint: () => (repo.spec?.suspend
+      ? 'This repository is paused. Resume it to accept jobs.'
+      : 'Push a commit or re-run a workflow on GitHub to see the first job land here.'),
+  });
+  const runsSide = h('div');
   async function drawPanel() {
     const my = ++panelSeq;
     if (tab === 'runs') {
-      if (panel.dataset.tab !== 'runs' || !runsTop.isConnected) {
-        replace(runsTop, loading('Loading runs'));
-        replace(panel, h('div.stack.s24', runsTop, events.el));
+      if (panel.dataset.tab !== 'runs' || !runsTree.el.isConnected) {
+        replace(panel, h('div.stack.s24', h('div.split', runsTree.el, runsSide), events.el));
       }
       panel.dataset.tab = 'runs';
+      runsTree.refresh();
       events.refresh();
       try {
-        const [runners, status] = await Promise.all([
-          api.repoRunners(name, 50), api.status().catch(() => null),
-        ]);
+        const status = await api.status().catch(() => null);
         if (my !== panelSeq) return;
-        replace(runsTop, runsPanel(runners || [], status));
-      } catch (ex) {
-        if (my !== panelSeq || ex.status === 401) return;
-        replace(runsTop, errorState(ex, drawPanel));
+        replace(runsSide, runsSidebar(status));
+      } catch {
+        /* the main tree still loaded; the sidebar just stays as it was */
       }
       return;
     }
@@ -172,29 +176,19 @@ export async function mount(root, ctx) {
     if (tab === 'settings') replace(panel, settingsPanel());
   }
 
-  function runsPanel(runners, status) {
+  function runsSidebar(status) {
     const cacheBytes = status && status.cache ? status.cache[name] || 0 : null;
     const cacheOn = repo.spec?.cache?.enabled !== false;
-    const table = runners.length
-      ? h('div.card.table-card',
-        h('div.card-head', h('h2.title-md', { text: 'Runs' }), h('span.help', { text: `Latest ${runners.length}` })),
-        h('div.table-wrap', h('table.t.stackable',
-          h('thead', h('tr', ['Job', 'Workflow', 'Runner', 'Waited', 'Took', 'Result'].map((t) => h('th', { scope: 'col', text: t })))),
-          h('tbody', runners.map(runRow)))))
-      : h('div.card.state',
-        h('h2.title-md', { text: 'No runs yet' }),
-        h('p', { text: repo.spec?.suspend ? 'This repository is paused. Resume it to accept jobs.' : 'Push a commit or re-run a workflow on GitHub to see the first job land here.' }));
     const warmMin = repo.spec?.warmPool?.min || 0;
-    return h('div.split', table,
-      h('div.stack',
-        h('div.fcard.f-sage.mid',
-          h('span.caption.soft', { text: 'Warm cache' }),
-          h('span.big.num', { text: cacheOn ? (cacheBytes !== null ? bytes(cacheBytes, 0) : 'On') : 'Off' }),
-          h('span.body-sm.soft', { text: cacheOn ? 'Repeat runs skip Docker layer rebuilds and package downloads.' : 'Every job starts cold.' })),
-        warmMin > 0 ? h('div.fcard.f-teal.mid',
-          h('span.caption.soft', { text: 'Warm pool' }),
-          h('span.big.num', { text: `${repo.status?.warmPoolSize ?? 0} of ${warmMin} idle` }),
-          h('span.body-sm.soft', { text: `${repo.status?.warmPoolHits ?? 0} job${repo.status?.warmPoolHits === 1 ? '' : 's'} started instantly from the pool.` })) : null));
+    return h('div.stack',
+      h('div.fcard.f-sage.mid',
+        h('span.caption.soft', { text: 'Warm cache' }),
+        h('span.big.num', { text: cacheOn ? (cacheBytes !== null ? bytes(cacheBytes, 0) : 'On') : 'Off' }),
+        h('span.body-sm.soft', { text: cacheOn ? 'Repeat runs skip Docker layer rebuilds and package downloads.' : 'Every job starts cold.' })),
+      warmMin > 0 ? h('div.fcard.f-teal.mid',
+        h('span.caption.soft', { text: 'Warm pool' }),
+        h('span.big.num', { text: `${repo.status?.warmPoolSize ?? 0} of ${warmMin} idle` }),
+        h('span.body-sm.soft', { text: `${repo.status?.warmPoolHits ?? 0} job${repo.status?.warmPoolHits === 1 ? '' : 's'} started instantly from the pool.` })) : null);
   }
 
   function jobsPanel() {
@@ -363,31 +357,5 @@ export async function mount(root, ctx) {
       } catch { /* keep the last good view */ }
     },
   };
-}
-
-function runRow(r) {
-  const created = parseTime(r.createdAt);
-  const started = parseTime(r.startedAt);
-  const finished = parseTime(r.finishedAt);
-  const waited = started ? between(created, started) : null;
-  const took = started ? (finished ? between(started, finished) : Date.now() - started) : null;
-  // GitHub's own verdict when it has arrived; otherwise what the runner did.
-  let result = jobResultPill(r);
-  if (!result) switch (r.state) {
-    case 'busy': result = pill('Running', 'st-check'); break;
-    case 'starting': result = pill('Starting', 'st-check'); break;
-    case 'idle': result = pill('Waiting for a job', 'st-hosted'); break;
-    case 'done': result = pill('Finished', 'st-ready'); break;
-    case 'failed': result = pill(r.infra ? 'Runner failed' : 'Failed', 'st-attn'); break;
-    default: result = pill(r.state || 'Unknown', 'st-hosted');
-  }
-  return h('tr',
-    h('td.first', h('b', { text: r.jobName || (r.state === 'idle' || r.state === 'starting' ? 'No job yet' : '—') }),
-      r.reason && r.state === 'failed' ? h('span.help.run-reason', { title: r.reason, text: preview(r.reason) || r.reason }) : null),
-    h('td', { 'data-label': 'Workflow', text: workflowFile(r.workflowRef) || '—' }),
-    h('td.mono', { 'data-label': 'Runner', text: r.id }),
-    h('td.num', { 'data-label': 'Waited', text: waited === null ? '—' : duration(waited) }),
-    h('td.num', { 'data-label': 'Took', text: took === null ? '—' : duration(took) }),
-    h('td', { 'data-label': 'Result', title: r.state === 'done' && !r.jobResult ? "The runner finished its job. The job's own result is on GitHub." : null }, result));
 }
 

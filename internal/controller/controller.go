@@ -153,6 +153,10 @@ type Controller struct {
 	statusMu   sync.Mutex // serialises status snapshots+writes
 	runnerMu   sync.Mutex // serialises runner record snapshots+writes
 	wg         sync.WaitGroup
+
+	runMetaQueue    chan runMetaRequest
+	runMetaMu       sync.Mutex
+	runMetaInflight map[string]bool
 }
 
 var _ core.Control = (*Controller)(nil)
@@ -201,31 +205,25 @@ type repoRuntime struct {
 }
 
 type runner struct {
-	id, repo     string
-	state        string // starting|idle|busy
-	completed    bool   // JobCompleted seen
-	result       string
-	ticket       core.Ticket
-	hasTicket    bool
-	profile      core.Profile // as admitted: reserve raised to the learned one
-	lease        *core.Lease
-	containerID  string
-	ghRunnerID   int64
-	createdAt    time.Time
-	startedAt    time.Time
-	jobStartedAt time.Time
-	jobID        string
-	jobName      string
-	workflowRef  string
-	// warm is true when this runner was started to fill spec.warmPool.min
-	// rather than to cover a scaleset-reported assigned job (decided once,
-	// at creation, from the active count vs assigned demand at that
-	// moment). It is lower priority than a non-warm runner for admission:
-	// see evictWarmRunner.
-	warm bool
-	// warmHit is set the first time a warm runner is assigned a job, so a
-	// redelivered JobStarted message cannot double-count the hit.
-	warmHit bool
+	id, repo      string
+	state         string // starting|idle|busy
+	completed     bool   // JobCompleted seen
+	result        string
+	ticket        core.Ticket
+	hasTicket     bool
+	profile       core.Profile // as admitted: reserve raised to the learned one
+	lease         *core.Lease
+	containerID   string
+	ghRunnerID    int64
+	createdAt     time.Time
+	startedAt     time.Time
+	jobStartedAt  time.Time
+	jobID         string
+	jobName       string
+	workflowRef   string
+	workflowRunID int64
+	warm          bool
+	warmHit       bool
 }
 
 const (
@@ -238,6 +236,7 @@ func (r *runner) record() core.RunnerRecord {
 	rec := core.RunnerRecord{
 		ID: r.id, RepoName: r.repo, ContainerID: r.containerID, State: r.state,
 		JobID: r.jobID, JobName: r.jobName, WorkflowRef: r.workflowRef, CreatedAt: r.createdAt,
+		WorkflowRunID: r.workflowRunID,
 	}
 	if r.completed {
 		rec.JobResult = r.result
@@ -329,6 +328,9 @@ func New(deps Deps, set Settings) (*Controller, error) {
 		runners:    map[string]*runner{},
 		dirty:      map[string]struct{}{},
 		statusKick: make(chan struct{}, 1),
+
+		runMetaQueue:    make(chan runMetaRequest, runMetaQueueSize),
+		runMetaInflight: map[string]bool{},
 	}, nil
 }
 
@@ -376,6 +378,9 @@ func (c *Controller) Run(ctx context.Context) error {
 	c.goTracked(func() { c.fanOutAdmission(ctx) })
 	c.goTracked(func() { c.statusWriter(ctx) })
 	c.goTracked(func() { c.maintenance(ctx) })
+	for range runMetaWorkers {
+		c.goTracked(func() { c.runMetaLoop(ctx) })
+	}
 
 	c.mu.Lock()
 	for _, rs := range c.repos {

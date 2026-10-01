@@ -73,6 +73,8 @@ export const api = {
   deleteRepository: (name) => request('DELETE', `/repositories/${enc(name)}`),
   repoRunners: (name, limit = 50, opts) =>
     request('GET', `/repositories/${enc(name)}/runners?limit=${limit}`, undefined, opts),
+  repoRuns: (name, limit = 50, opts) =>
+    request('GET', `/repositories/${enc(name)}/runs?limit=${limit}`, undefined, opts),
   repoEvents: (name, limit = 50, opts) =>
     request('GET', `/repositories/${enc(name)}/events?limit=${limit}`, undefined, opts),
   runners: (opts) => request('GET', '/runners', undefined, opts),

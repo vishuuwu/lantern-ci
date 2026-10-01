@@ -73,6 +73,9 @@ func (f *fakeGitHub) ListRunners(context.Context) ([]core.GitHubRunner, error) {
 	return f.runners, f.runnersErr
 }
 func (f *fakeGitHub) DeleteRunner(context.Context, int64) error { return nil }
+func (f *fakeGitHub) GetWorkflowRun(context.Context, int64) (core.WorkflowRun, error) {
+	return core.WorkflowRun{}, errors.New("not implemented")
+}
 
 var testNow = time.Date(2026, 9, 27, 12, 0, 0, 0, time.UTC)
 

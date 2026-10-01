@@ -105,10 +105,43 @@ type fakeStore struct {
 	repos   map[string]v1alpha1.Repository
 	runners map[string]core.RunnerRecord
 	events  []core.Event
+	runs    map[string]core.WorkflowRun
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{repos: map[string]v1alpha1.Repository{}, runners: map[string]core.RunnerRecord{}}
+	return &fakeStore{repos: map[string]v1alpha1.Repository{}, runners: map[string]core.RunnerRecord{}, runs: map[string]core.WorkflowRun{}}
+}
+
+func (s *fakeStore) GetWorkflowRun(_ context.Context, repo string, runID int64) (core.WorkflowRun, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, ok := s.runs[runMetaKey(repo, runID)]
+	return run, ok, nil
+}
+
+func (s *fakeStore) PutWorkflowRun(_ context.Context, repo string, run core.WorkflowRun) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.repos[repo]; !ok {
+		return fmt.Errorf("workflow run %d: repository %q: %w", run.RunID, repo, core.ErrNotFound)
+	}
+	if run.FetchedAt.IsZero() {
+		run.FetchedAt = time.Now()
+	}
+	s.runs[runMetaKey(repo, run.RunID)] = run
+	return nil
+}
+
+func (s *fakeStore) ListWorkflowRuns(_ context.Context, repo string, runIDs []int64) (map[int64]core.WorkflowRun, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[int64]core.WorkflowRun{}
+	for _, id := range runIDs {
+		if run, ok := s.runs[runMetaKey(repo, id)]; ok {
+			out[id] = run
+		}
+	}
+	return out, nil
 }
 
 func (s *fakeStore) UpsertRepository(_ context.Context, r v1alpha1.Repository) (v1alpha1.Repository, error) {
@@ -752,6 +785,7 @@ type fakeGitHub struct {
 	vars    map[string]string
 	runners []core.GitHubRunner
 	deleted []int64
+	runs    map[int64]core.WorkflowRun
 }
 
 func (g *fakeGitHub) Probe(context.Context) (core.RepoInfo, core.TokenInfo, error) {
@@ -794,6 +828,15 @@ func (g *fakeGitHub) DeleteRunner(_ context.Context, id int64) error {
 	defer g.mu.Unlock()
 	g.deleted = append(g.deleted, id)
 	return nil
+}
+func (g *fakeGitHub) GetWorkflowRun(_ context.Context, runID int64) (core.WorkflowRun, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	run, ok := g.runs[runID]
+	if !ok {
+		return core.WorkflowRun{}, fmt.Errorf("run %d: %w", runID, core.ErrNotFound)
+	}
+	return run, nil
 }
 
 func maps(m map[string]string) map[string]string {

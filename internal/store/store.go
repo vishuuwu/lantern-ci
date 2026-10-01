@@ -292,8 +292,8 @@ func (s *Store) PutRunner(ctx context.Context, r core.RunnerRecord) error {
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO runners (id, repo, container_id, lease_id, ticket_mem, state, job_id, job_name,
 			                     workflow_ref, created, started, finished, exit_code, infra, reason, job_result,
-			                     memory_peak, oom_killed, memory_peak_resident)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			                     memory_peak, oom_killed, memory_peak_resident, workflow_run_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				repo = excluded.repo, container_id = excluded.container_id, lease_id = excluded.lease_id,
 				ticket_mem = excluded.ticket_mem, state = excluded.state, job_id = excluded.job_id,
@@ -303,10 +303,11 @@ func (s *Store) PutRunner(ctx context.Context, r core.RunnerRecord) error {
 				job_result = CASE WHEN excluded.job_result != '' THEN excluded.job_result ELSE runners.job_result END,
 				memory_peak = max(excluded.memory_peak, runners.memory_peak),
 				oom_killed = max(excluded.oom_killed, runners.oom_killed),
-				memory_peak_resident = max(excluded.memory_peak_resident, runners.memory_peak_resident)`,
+				memory_peak_resident = max(excluded.memory_peak_resident, runners.memory_peak_resident),
+				workflow_run_id = CASE WHEN excluded.workflow_run_id != 0 THEN excluded.workflow_run_id ELSE runners.workflow_run_id END`,
 			r.ID, r.RepoName, r.ContainerID, r.LeaseID, r.TicketMem, r.State, r.JobID, r.JobName,
 			r.WorkflowRef, r.CreatedAt.UnixNano(), nanos(r.StartedAt), nanos(r.FinishedAt), r.ExitCode, r.Infra, r.Reason,
-			r.JobResult, r.MemoryPeak, r.OOMKilled, r.MemoryPeakResident)
+			r.JobResult, r.MemoryPeak, r.OOMKilled, r.MemoryPeakResident, r.WorkflowRunID)
 		if err != nil {
 			return fmt.Errorf("store: put runner %s: %w", r.ID, err)
 		}
@@ -316,7 +317,7 @@ func (s *Store) PutRunner(ctx context.Context, r core.RunnerRecord) error {
 
 const runnerColumns = `id, repo, container_id, lease_id, ticket_mem, state, job_id, job_name,
 	workflow_ref, created, started, finished, exit_code, infra, reason, job_result, memory_peak, oom_killed,
-	memory_peak_resident`
+	memory_peak_resident, workflow_run_id`
 
 // ListRunners returns runners ordered by creation time. With activeOnly,
 // finished (done/failed) runners are omitted.
@@ -339,7 +340,7 @@ func (s *Store) ListRunners(ctx context.Context, activeOnly bool) ([]core.Runner
 		)
 		if err := rows.Scan(&r.ID, &r.RepoName, &r.ContainerID, &r.LeaseID, &r.TicketMem, &r.State, &r.JobID,
 			&r.JobName, &r.WorkflowRef, &created, &started, &finished, &exitRaw, &r.Infra, &r.Reason, &r.JobResult,
-			&r.MemoryPeak, &r.OOMKilled, &r.MemoryPeakResident); err != nil {
+			&r.MemoryPeak, &r.OOMKilled, &r.MemoryPeakResident, &r.WorkflowRunID); err != nil {
 			return nil, fmt.Errorf("store: list runners: %w", err)
 		}
 		r.CreatedAt = time.Unix(0, created).UTC()
@@ -475,6 +476,126 @@ func (s *Store) ListEvents(ctx context.Context, repoName string, limit int) ([]c
 	}
 	slices.Reverse(out)
 	return out, nil
+}
+
+// ---------- Workflow run metadata cache ----------
+
+const workflowRunColumns = `head_sha, head_branch, pr_number, pr_title, pr_url, commit_message, event,
+	display_title, html_url, status, conclusion, fetched`
+
+// GetWorkflowRun returns the cached metadata of one GitHub workflow run, or
+// false if it has never been fetched for this repository.
+func (s *Store) GetWorkflowRun(ctx context.Context, repo string, runID int64) (core.WorkflowRun, bool, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+workflowRunColumns+` FROM workflow_runs WHERE repo = ? AND run_id = ?`, repo, runID)
+	run, err := scanWorkflowRun(row, repo, runID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.WorkflowRun{}, false, nil
+	}
+	if err != nil {
+		return core.WorkflowRun{}, false, fmt.Errorf("store: get workflow run %d of %s: %w", runID, repo, err)
+	}
+	return run, true, nil
+}
+
+// ListWorkflowRuns returns the cached metadata of every runID already
+// fetched for repo, keyed by run id. Ids with no cached row are left out,
+// never an error: the caller fetches them lazily.
+func (s *Store) ListWorkflowRuns(ctx context.Context, repo string, runIDs []int64) (map[int64]core.WorkflowRun, error) {
+	out := map[int64]core.WorkflowRun{}
+	ids := slices.Compact(slices.Sorted(slices.Values(runIDs)))
+	ids = slices.DeleteFunc(ids, func(id int64) bool { return id == 0 })
+	if len(ids) == 0 {
+		return out, nil
+	}
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, repo)
+	placeholders := make([]string, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	query := `SELECT run_id, ` + workflowRunColumns + ` FROM workflow_runs WHERE repo = ? AND run_id IN (` +
+		strings.Join(placeholders, ",") + `)`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list workflow runs of %s: %w", repo, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var runID int64
+		run, err := scanWorkflowRunWithID(rows, repo, &runID)
+		if err != nil {
+			return nil, fmt.Errorf("store: list workflow runs of %s: %w", repo, err)
+		}
+		out[runID] = run
+	}
+	return out, rows.Err()
+}
+
+// PutWorkflowRun inserts or replaces the cached metadata of one workflow run.
+// The repository must exist.
+func (s *Store) PutWorkflowRun(ctx context.Context, repo string, run core.WorkflowRun) error {
+	if run.RunID == 0 {
+		return errors.New("store: put workflow run: run id is 0")
+	}
+	fetched := run.FetchedAt
+	if fetched.IsZero() {
+		fetched = s.now()
+	}
+	return s.write(ctx, func(tx *sql.Tx) error {
+		var one int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM repositories WHERE name = ?`, repo).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("workflow run %d: repository %q: %w", run.RunID, repo, core.ErrNotFound)
+		}
+		if err != nil {
+			return fmt.Errorf("store: put workflow run %d of %s: %w", run.RunID, repo, err)
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO workflow_runs (repo, run_id, head_sha, head_branch, pr_number, pr_title, pr_url,
+			                           commit_message, event, display_title, html_url, status, conclusion, fetched)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(repo, run_id) DO UPDATE SET
+				head_sha = excluded.head_sha, head_branch = excluded.head_branch, pr_number = excluded.pr_number,
+				pr_title = excluded.pr_title, pr_url = excluded.pr_url, commit_message = excluded.commit_message,
+				event = excluded.event, display_title = excluded.display_title, html_url = excluded.html_url,
+				status = excluded.status, conclusion = excluded.conclusion, fetched = excluded.fetched`,
+			repo, run.RunID, run.HeadSHA, run.HeadBranch, run.PRNumber, run.PRTitle, run.PRURL,
+			run.CommitMessage, run.Event, run.DisplayTitle, run.HTMLURL, run.Status, run.Conclusion, fetched.UnixNano())
+		if err != nil {
+			return fmt.Errorf("store: put workflow run %d of %s: %w", run.RunID, repo, err)
+		}
+		return nil
+	})
+}
+
+func scanWorkflowRun(sc scanner, _ string, runID int64) (core.WorkflowRun, error) {
+	var (
+		run     core.WorkflowRun
+		fetched int64
+	)
+	if err := sc.Scan(&run.HeadSHA, &run.HeadBranch, &run.PRNumber, &run.PRTitle, &run.PRURL,
+		&run.CommitMessage, &run.Event, &run.DisplayTitle, &run.HTMLURL, &run.Status, &run.Conclusion, &fetched); err != nil {
+		return core.WorkflowRun{}, err
+	}
+	run.RunID = runID
+	run.FetchedAt = time.Unix(0, fetched).UTC()
+	return run, nil
+}
+
+func scanWorkflowRunWithID(sc scanner, _ string, runID *int64) (core.WorkflowRun, error) {
+	var (
+		run     core.WorkflowRun
+		fetched int64
+	)
+	if err := sc.Scan(runID, &run.HeadSHA, &run.HeadBranch, &run.PRNumber, &run.PRTitle, &run.PRURL,
+		&run.CommitMessage, &run.Event, &run.DisplayTitle, &run.HTMLURL, &run.Status, &run.Conclusion, &fetched); err != nil {
+		return core.WorkflowRun{}, err
+	}
+	run.RunID = *runID
+	run.FetchedAt = time.Unix(0, fetched).UTC()
+	return run, nil
 }
 
 func nanos(t *time.Time) any {

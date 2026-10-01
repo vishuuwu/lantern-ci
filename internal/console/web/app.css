@@ -177,6 +177,27 @@ table.t td .help.run-reason{overflow-wrap:anywhere;min-width:16ch;max-width:48ch
 .banner.ok{background:#dde9df;color:var(--success-ink)}
 .banner.info{background:var(--surface-card);color:var(--body-strong)}
 
+/* runs tree (lib/runs.js): PR/branch/scheduled -> commit -> workflow run -> job */
+.run-group{padding:var(--s-md) var(--s-lg)}
+.run-group > summary{cursor:pointer;list-style:none}
+.run-group > summary::-webkit-details-marker{display:none}
+.run-group-summary{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.run-group-kind{background:var(--surface-card);color:var(--muted)}
+.run-group-title{font:600 16px/1.3 var(--sans);color:var(--ink);text-decoration:none}
+.run-group-title:hover{text-decoration:underline}
+.run-commits{margin-top:var(--s-md);padding-left:var(--s-md);border-left:1px solid var(--hairline)}
+.run-commit{border:0}
+.run-commit > summary{cursor:pointer;list-style:none;display:flex;align-items:baseline;gap:8px}
+.run-commit > summary::-webkit-details-marker{display:none}
+.run-commit-sha{font:600 13px var(--mono);color:var(--muted)}
+.run-commit-sha a{color:inherit;text-decoration:none}
+.run-commit-sha a:hover{text-decoration:underline}
+.run-commit-msg{color:var(--body-strong);overflow-wrap:anywhere}
+.run-workflows{margin-top:10px;padding-left:var(--s-md);border-left:1px solid var(--hairline)}
+.run-wf-head{margin-bottom:4px}
+.run-wf-head b{font-size:14px}
+.run-wf + .run-wf{margin-top:var(--s-md)}
+
 /* states */
 .state{display:grid;place-items:center;text-align:center;gap:var(--s-md);padding:var(--s-xxl) var(--s-lg)}
 .state p{color:var(--muted)}

@@ -604,6 +604,59 @@ func TestDispatchWorkflow(t *testing.T) {
 	})
 }
 
+func TestGetWorkflowRun(t *testing.T) {
+	t.Run("pull request", func(t *testing.T) {
+		f := newFakeAPI(t)
+		f.handle("GET "+rp("/actions/runs/123"), func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, 200, map[string]any{
+				"head_sha": "abc123def456", "head_branch": "fix-flaky", "event": "pull_request",
+				"display_title": "Fix the flaky test", "html_url": "https://github.com/acme/widgets/actions/runs/123",
+				"status": "completed", "conclusion": "success",
+				"head_commit":   map[string]any{"message": "Fix the flaky test\n\nLong body here."},
+				"pull_requests": []map[string]any{{"number": 42, "url": "https://api.github.com/repos/acme/widgets/pulls/42"}},
+			})
+		})
+		run, err := newTestClient(t, f, patCred("ghp_x")).GetWorkflowRun(context.Background(), 123)
+		require.NoError(t, err)
+		require.Equal(t, core.WorkflowRun{
+			RunID: 123, HeadSHA: "abc123def456", HeadBranch: "fix-flaky",
+			PRNumber: 42, PRTitle: "Fix the flaky test", PRURL: "https://github.com/acme/widgets/pull/42",
+			CommitMessage: "Fix the flaky test", Event: "pull_request", DisplayTitle: "Fix the flaky test",
+			HTMLURL: "https://github.com/acme/widgets/actions/runs/123", Status: "completed", Conclusion: "success",
+			FetchedAt: run.FetchedAt,
+		}, run)
+		require.False(t, run.FetchedAt.IsZero())
+		require.True(t, run.Terminal())
+	})
+	t.Run("push with no pull request", func(t *testing.T) {
+		f := newFakeAPI(t)
+		f.handle("GET "+rp("/actions/runs/456"), func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, 200, map[string]any{
+				"head_sha": "deadbeef", "head_branch": "main", "event": "push",
+				"display_title": "Bump version", "html_url": "https://github.com/acme/widgets/actions/runs/456",
+				"status": "in_progress", "conclusion": "",
+				"head_commit": map[string]any{"message": "Bump version"}, "pull_requests": []map[string]any{},
+			})
+		})
+		run, err := newTestClient(t, f, patCred("ghp_x")).GetWorkflowRun(context.Background(), 456)
+		require.NoError(t, err)
+		require.Zero(t, run.PRNumber)
+		require.Equal(t, "main", run.HeadBranch)
+		require.Equal(t, "in_progress", run.Status)
+		require.False(t, run.Terminal())
+	})
+	t.Run("run id required", func(t *testing.T) {
+		f := newFakeAPI(t)
+		_, err := newTestClient(t, f, patCred("ghp_x")).GetWorkflowRun(context.Background(), 0)
+		require.Error(t, err)
+	})
+	t.Run("not found", func(t *testing.T) {
+		f := newFakeAPI(t)
+		_, err := newTestClient(t, f, patCred("ghp_x")).GetWorkflowRun(context.Background(), 999)
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+}
+
 func TestStringRedacts(t *testing.T) {
 	_, keyPEM := testRSAKeyPEM(t)
 	f := newFakeAPI(t)

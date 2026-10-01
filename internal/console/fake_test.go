@@ -22,12 +22,13 @@ type fakeControl struct {
 	previews []core.PreviewRequest
 	calls    []string
 	limit    int
+	runs     map[int64]core.WorkflowRun // run id -> metadata, as if already cached
 }
 
 var _ core.ConsoleControl = (*fakeControl)(nil)
 
 func newFakeControl() *fakeControl {
-	return &fakeControl{repos: map[string]v1alpha1.Repository{}, creds: map[string]core.Credential{}}
+	return &fakeControl{repos: map[string]v1alpha1.Repository{}, creds: map[string]core.Credential{}, runs: map[int64]core.WorkflowRun{}}
 }
 
 func (f *fakeControl) record(call string) {
@@ -234,4 +235,19 @@ func (f *fakeControl) PatchJobs(ctx context.Context, name string, jobs v1alpha1.
 	}
 	r.Spec.Jobs = jobs
 	return f.Apply(ctx, r)
+}
+
+func (f *fakeControl) WorkflowRuns(ctx context.Context, name string, runIDs []int64) (map[int64]core.WorkflowRun, error) {
+	if _, err := f.Get(ctx, name); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[int64]core.WorkflowRun{}
+	for _, id := range runIDs {
+		if run, ok := f.runs[id]; ok {
+			out[id] = run
+		}
+	}
+	return out, nil
 }

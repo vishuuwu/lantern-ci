@@ -98,6 +98,7 @@ func TestUpgradeFromV1(t *testing.T) {
 	require.Empty(t, runners[0].JobResult)
 	require.Zero(t, runners[0].MemoryPeak, "rows from before 0003 read as unknown peak")
 	require.Zero(t, runners[0].MemoryPeakResident, "rows from before 0004 read as unknown resident peak")
+	require.Zero(t, runners[0].WorkflowRunID, "rows from before 0005 read as having no run id")
 
 	require.NoError(t, s.SetRunnerJobResult(ctx, "old", "failed"))
 	runners, err = s.ListRunners(ctx, false)
@@ -129,6 +130,83 @@ func TestMemoryPeakPersisted(t *testing.T) {
 	require.Equal(t, int64(1<<29), byID["ok"].MemoryPeakResident)
 	require.Equal(t, int64(1<<30), byID["ok"].MemoryPeak)
 	require.False(t, byID["ok"].OOMKilled)
+}
+
+func TestRunnerWorkflowRunID(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, Options{})
+	_, err := s.UpsertRepository(ctx, repo("app"))
+	require.NoError(t, err)
+
+	require.NoError(t, s.PutRunner(ctx, core.RunnerRecord{ID: "r0", RepoName: "app", State: "busy", WorkflowRunID: 123}))
+	all, err := s.ListRunners(ctx, true)
+	require.NoError(t, err)
+	require.EqualValues(t, 123, all[0].WorkflowRunID)
+
+	// A later PutRunner with WorkflowRunID 0 (e.g. a stale snapshot) never
+	// un-links a runner from the run it was already tied to.
+	require.NoError(t, s.PutRunner(ctx, core.RunnerRecord{ID: "r0", RepoName: "app", State: "busy"}))
+	all, err = s.ListRunners(ctx, true)
+	require.NoError(t, err)
+	require.EqualValues(t, 123, all[0].WorkflowRunID)
+}
+
+func TestWorkflowRunCache(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newStore(t, Options{Now: func() time.Time { return time.Date(2026, 9, 30, 10, 0, 0, 0, time.UTC) }})
+	_, err := s.UpsertRepository(ctx, repo("app"))
+	require.NoError(t, err)
+
+	_, ok, err := s.GetWorkflowRun(ctx, "app", 1)
+	require.NoError(t, err)
+	require.False(t, ok, "never fetched")
+
+	run := core.WorkflowRun{
+		RunID: 1, HeadSHA: "abc123", HeadBranch: "main", CommitMessage: "Bump version",
+		Event: "push", DisplayTitle: "Bump version", HTMLURL: "https://github.com/acme/app/actions/runs/1",
+		Status: "in_progress",
+	}
+	require.NoError(t, s.PutWorkflowRun(ctx, "app", run))
+	got, ok, err := s.GetWorkflowRun(ctx, "app", 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "abc123", got.HeadSHA)
+	require.Equal(t, "in_progress", got.Status)
+	require.False(t, got.FetchedAt.IsZero())
+
+	// A refetch (the run completed) replaces the row in place.
+	run.Status, run.Conclusion = "completed", "success"
+	require.NoError(t, s.PutWorkflowRun(ctx, "app", run))
+	got, ok, err = s.GetWorkflowRun(ctx, "app", 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "completed", got.Status)
+	require.Equal(t, "success", got.Conclusion)
+	require.True(t, got.Terminal())
+
+	require.NoError(t, s.PutWorkflowRun(ctx, "app", core.WorkflowRun{
+		RunID: 2, HeadSHA: "def456", HeadBranch: "feature", PRNumber: 7, PRTitle: "Add feature", Status: "completed", Conclusion: "failure",
+	}))
+	require.ErrorIs(t, s.PutWorkflowRun(ctx, "nope", core.WorkflowRun{RunID: 3}), core.ErrNotFound)
+	require.Error(t, s.PutWorkflowRun(ctx, "app", core.WorkflowRun{}), "run id 0 is rejected")
+
+	byID, err := s.ListWorkflowRuns(ctx, "app", []int64{1, 2, 3, 0, 1})
+	require.NoError(t, err)
+	require.Len(t, byID, 2, "run 3 was never fetched and 0 is ignored")
+	require.Equal(t, 7, byID[2].PRNumber)
+	require.Equal(t, "Add feature", byID[2].PRTitle)
+
+	empty, err := s.ListWorkflowRuns(ctx, "app", nil)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+
+	// Deleting the repository drops its cached runs too (CASCADE).
+	require.NoError(t, s.DeleteRepository(ctx, "app"))
+	_, err = s.UpsertRepository(ctx, repo("app"))
+	require.NoError(t, err)
+	byID, err = s.ListWorkflowRuns(ctx, "app", []int64{1, 2})
+	require.NoError(t, err)
+	require.Empty(t, byID)
 }
 
 func TestRefusesNewerSchema(t *testing.T) {

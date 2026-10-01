@@ -308,6 +308,14 @@ func (fakeGitHub) DeleteVariable(context.Context, string) error                 
 func (fakeGitHub) DispatchWorkflow(context.Context, string, string) (int64, error) { return 1, nil }
 func (fakeGitHub) ListRunners(context.Context) ([]core.GitHubRunner, error)        { return nil, nil }
 func (fakeGitHub) DeleteRunner(context.Context, int64) error                       { return nil }
+func (fakeGitHub) GetWorkflowRun(_ context.Context, runID int64) (core.WorkflowRun, error) {
+	return core.WorkflowRun{
+		RunID: runID, HeadSHA: "e2e0000000000000000000000000000000000ff", HeadBranch: "main",
+		CommitMessage: "e2e test commit", Event: "push", DisplayTitle: "e2e test commit",
+		HTMLURL: "https://github.com/acme/e2e/actions/runs/1", Status: "completed", Conclusion: "success",
+		FetchedAt: time.Now(),
+	}, nil
+}
 
 // fakePreflight reports every onboarding condition True.
 type fakePreflight struct{}

@@ -125,6 +125,7 @@ func New(opts Options) (*Server, error) {
 	mux.HandleFunc("POST /api/repositories/{name}/resume", s.auth(s.repoAction(core.ConsoleControl.Resume)))
 	mux.HandleFunc("POST /api/repositories/{name}/cache/purge", s.auth(s.purgeCache))
 	mux.HandleFunc("GET /api/repositories/{name}/runners", s.auth(s.repoRunners))
+	mux.HandleFunc("GET /api/repositories/{name}/runs", s.auth(s.repoRuns))
 	mux.HandleFunc("GET /api/repositories/{name}/events", s.auth(s.events))
 	mux.HandleFunc("POST /api/preview", s.auth(s.preview))
 	mux.HandleFunc("GET /api/runners", s.auth(s.activeRunners))
@@ -554,6 +555,36 @@ func (s *Server) repoRunners(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	api.WriteJSON(w, http.StatusOK, nonNil(runners))
+}
+
+// repoRuns serves the Runs tab's pre-grouped view: PR/branch/scheduled →
+// commit → workflow run → job. It resolves workflow-run metadata for every
+// distinct run id the runners reference; any id not yet cached (fetched
+// lazily and in the background by the controller) falls back into the
+// response's flat Ungrouped list rather than blocking.
+func (s *Server) repoRuns(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	limit, ok := limitParam(w, r)
+	if !ok {
+		return
+	}
+	runners, err := s.ctrl.RepoRunners(r.Context(), name, limit)
+	if err != nil {
+		api.WriteError(w, err)
+		return
+	}
+	runIDs := make([]int64, 0, len(runners))
+	for _, rec := range runners {
+		if rec.WorkflowRunID != 0 {
+			runIDs = append(runIDs, rec.WorkflowRunID)
+		}
+	}
+	runs, err := s.ctrl.WorkflowRuns(r.Context(), name, runIDs)
+	if err != nil {
+		api.WriteError(w, err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, BuildRunsTree(runners, runs))
 }
 
 // activeRunners lists runners that have not finished, across repositories,

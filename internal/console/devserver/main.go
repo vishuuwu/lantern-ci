@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/fastcode/lantern/api/v1alpha1"
+	"github.com/fastcode/lantern/internal/console"
 	"github.com/fastcode/lantern/internal/core"
 )
 
@@ -285,6 +286,10 @@ type server struct {
 	events   []core.Event
 	status   core.SystemStatus
 	previews map[string][]jobInfo // github → last preview jobs
+	// runs is per-repository workflow-run metadata, keyed by run id:
+	// RunnerRecord.WorkflowRunID -> core.WorkflowRun, exactly what
+	// Controller.WorkflowRuns would resolve for real.
+	runs map[string]map[int64]core.WorkflowRun
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -420,18 +425,81 @@ func newServer(web string) *server {
 		"starting container: Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: failed to pre-register with sysbox-fs: rpc error: code = Internal desc = Initialization error for container-id 4b81e8e47538b2374e1c664eba07070743e9147d4827bfabfeff620e885ee84c: unknown")
 	mkRun("lnt-lighthouseos-7a02c4e9", "lighthouseos", "", "", "failed", 8*m, 0, 7*m, &sixtyFive, true, "starting container: OCI runtime create failed")
 	mkRun("lnt-billy-2d7f0b11", "billy", "migration-integrity", "migration-integrity.yml", "done", 55*m, 55*m-6*sec, 49*m, &zero, false, "")
+	mkRun("lnt-notetaker-9f0a3b21", "lighthouse-notetaker", "SBOM (CycloneDX)", "security-scan.yml", "done", 45*m, 45*m-8*sec, 42*m, &zero, false, "")
 	// GitHub's verdicts. Mypy failed its checks although the runner exited
 	// cleanly; the infra failure never got a job, so it has none.
 	for id, res := range map[string]string{
 		"lnt-notetaker-7c1e04aa": "succeeded", "lnt-notetaker-19b2d3f0": "failed",
 		"lnt-notetaker-55e1b7c3": "failed", "lnt-notetaker-0d9a4be1": "canceled",
-		"lnt-billy-2d7f0b11": "skipped",
+		"lnt-billy-2d7f0b11": "skipped", "lnt-notetaker-9f0a3b21": "succeeded",
 	} {
 		for i := range s.runners {
 			if s.runners[i].ID == id {
 				s.runners[i].JobResult = res
 			}
 		}
+	}
+
+	// Workflow-run ids, and the PR/commit/run metadata they resolve to: see
+	// docs/console/CONTRACT.md's "Runs tab grouping". lighthouse-notetaker
+	// exercises a PR with two commits (the newer one superseding the
+	// older's CI run) plus a scheduled run with no ref change; billy
+	// exercises a plain push to main. lnt-billy-81c0e5aa and lighthouseos's
+	// runners never got a job, so they are left with run id 0 on purpose:
+	// the console's flat "not yet linked to a run" fallback.
+	for id, runID := range map[string]int64{
+		"lnt-notetaker-a0c6e912": 9001, "lnt-notetaker-5b1f22c0": 9002,
+		"lnt-notetaker-7c1e04aa": 9003, "lnt-notetaker-19b2d3f0": 9003, "lnt-notetaker-0d9a4be1": 9003,
+		"lnt-notetaker-55e1b7c3": 9004,
+		"lnt-notetaker-9f0a3b21": 9005,
+		"lnt-billy-3fa2c1d0":     9101,
+		"lnt-billy-2d7f0b11":     9102,
+	} {
+		for i := range s.runners {
+			if s.runners[i].ID == id {
+				s.runners[i].WorkflowRunID = runID
+			}
+		}
+	}
+	notetakerGH := s.repos["lighthouse-notetaker"].Spec.GitHub
+	billyGH := s.repos["billy"].Spec.GitHub
+	s.runs = map[string]map[int64]core.WorkflowRun{
+		"lighthouse-notetaker": {
+			9001: {RunID: 9001, HeadSHA: "f1e2d3c4b5a6978877665544332211009988776", HeadBranch: "fix-meeting-bot-flake",
+				PRNumber: 128, PRTitle: "Fix flaky meeting-bot test", PRURL: "https://github.com/" + notetakerGH + "/pull/128",
+				Event: "pull_request", CommitMessage: "Retry the control-plane health check instead of asserting on the first poll",
+				DisplayTitle: "Fix flaky meeting-bot test", HTMLURL: "https://github.com/" + notetakerGH + "/actions/runs/9001",
+				Status: "in_progress"},
+			9002: {RunID: 9002, HeadSHA: "f1e2d3c4b5a6978877665544332211009988776", HeadBranch: "fix-meeting-bot-flake",
+				PRNumber: 128, PRTitle: "Fix flaky meeting-bot test", PRURL: "https://github.com/" + notetakerGH + "/pull/128",
+				Event: "pull_request", CommitMessage: "Retry the control-plane health check instead of asserting on the first poll",
+				DisplayTitle: "Fix flaky meeting-bot test", HTMLURL: "https://github.com/" + notetakerGH + "/actions/runs/9002",
+				Status: "in_progress"},
+			9003: {RunID: 9003, HeadSHA: "a9b8c7d6e5f4039281726354453627180990011", HeadBranch: "fix-meeting-bot-flake",
+				PRNumber: 128, PRTitle: "Fix flaky meeting-bot test", PRURL: "https://github.com/" + notetakerGH + "/pull/128",
+				Event: "pull_request", CommitMessage: "Fix flaky meeting-bot test",
+				DisplayTitle: "Fix flaky meeting-bot test", HTMLURL: "https://github.com/" + notetakerGH + "/actions/runs/9003",
+				Status: "completed", Conclusion: "failure"},
+			9004: {RunID: 9004, HeadSHA: "a9b8c7d6e5f4039281726354453627180990011", HeadBranch: "fix-meeting-bot-flake",
+				PRNumber: 128, PRTitle: "Fix flaky meeting-bot test", PRURL: "https://github.com/" + notetakerGH + "/pull/128",
+				Event: "pull_request", CommitMessage: "Fix flaky meeting-bot test",
+				DisplayTitle: "Fix flaky meeting-bot test", HTMLURL: "https://github.com/" + notetakerGH + "/actions/runs/9004",
+				Status: "completed", Conclusion: "failure"},
+			9005: {RunID: 9005, HeadSHA: "deadbeefcafebabe00112233445566778899aabb", HeadBranch: "main",
+				Event: "schedule", CommitMessage: "Merge pull request #127 from stencilman/update-deps",
+				DisplayTitle: "security-scan.yml nightly", HTMLURL: "https://github.com/" + notetakerGH + "/actions/runs/9005",
+				Status: "completed", Conclusion: "success"},
+		},
+		"billy": {
+			9101: {RunID: 9101, HeadSHA: "c0ffee1234567890abcdef1234567890abcdef12", HeadBranch: "main",
+				Event: "push", CommitMessage: "Add migration integrity check for v2 tables",
+				DisplayTitle: "Add migration integrity check for v2 tables", HTMLURL: "https://github.com/" + billyGH + "/actions/runs/9101",
+				Status: "in_progress"},
+			9102: {RunID: 9102, HeadSHA: "c0ffee1234567890abcdef1234567890abcdef12", HeadBranch: "main",
+				Event: "push", CommitMessage: "Add migration integrity check for v2 tables",
+				DisplayTitle: "Add migration integrity check for v2 tables", HTMLURL: "https://github.com/" + billyGH + "/actions/runs/9102",
+				Status: "completed", Conclusion: "success"},
+		},
 	}
 
 	ev := func(ago time.Duration, repo string, t core.EventType, reason, msg string) {
@@ -744,6 +812,18 @@ func (s *server) repoRoute(w http.ResponseWriter, r *http.Request, name, rest st
 			out = out[:n]
 		}
 		writeJSON(w, 200, out)
+	case rest == "runs" && r.Method == http.MethodGet:
+		out := []core.RunnerRecord{}
+		for _, x := range s.runners {
+			if x.RepoName == name {
+				out = append(out, x)
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+		if n := limit(r); len(out) > n {
+			out = out[:n]
+		}
+		writeJSON(w, 200, console.BuildRunsTree(out, s.runs[name]))
 	case rest == "events" && r.Method == http.MethodGet:
 		writeJSON(w, 200, s.eventsFor(name, limit(r)))
 	default:
