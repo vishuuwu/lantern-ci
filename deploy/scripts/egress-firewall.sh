@@ -16,14 +16,19 @@
 #     services. LANTERN_FW_ALLOW_CIDRS punches explicit holes.
 #   - Connections to the host itself are rejected except DNS and
 #     LANTERN_FW_ALLOW_TCP_PORTS.
-#   - With LANTERN_FW_ISOLATE_JOBS=1 (default), job containers cannot talk to
-#     each other across the bridge; only the pull-through mirrors (fixed
-#     MACs) are reachable, each on its own port: the registry mirror on
-#     5000, the npm/bun mirror on 4873, the pip mirror on 3141.
+#   - Job-to-job isolation and job-to-mirror reachability are NOT handled
+#     here (see ADR-018): they are the job bridge's own enable_icc=false,
+#     plus one private docker network per job that uses a mirror (joined
+#     only by that job and the mirrors it configured, created and removed
+#     by lanternd itself at runtime). A second nftables table matching
+#     mirror MACs used to try to allow mirror traffic here and could not:
+#     Docker's own icc=false enforcement is a separate table at the same
+#     hook, and an accept in one table never overrides a drop reached in
+#     another.
 #
-# The rules live in two dedicated tables (inet lantern_egress, bridge
-# lantern_isolation), are replaced atomically, and never touch Docker's or
-# anyone else's rules. lantern-egress.service loads them at boot.
+# The rules live in one dedicated table (inet lantern_egress), replaced
+# atomically, and never touch Docker's or anyone else's rules.
+# lantern-egress.service loads them at boot.
 
 set -Eeuo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -33,7 +38,7 @@ HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 . "$HERE/render.sh"
 trap 'log_error "failed at line $LINENO: $BASH_COMMAND"' ERR
 
-readonly T_INET=lantern_egress T_BRIDGE=lantern_isolation
+readonly T_INET=lantern_egress
 
 action=""
 while (($#)); do
@@ -115,8 +120,9 @@ $([[ -n "$allow_ports" ]] && printf '\t\telements = { %s }\n' "$allow_ports")
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
 		iifname != "$ifc" accept
-		# Same-bridge traffic (seen here only with br_netfilter); isolation
-		# between jobs is enforced in the bridge table below.
+		# Same-bridge traffic (seen here only with br_netfilter). Job-to-job
+		# and job-to-mirror isolation is not handled here at all (ADR-018):
+		# it is Docker's own network membership, enforced by lanternd.
 		oifname "$ifc" accept
 		meta l4proto { tcp, udp } th dport 53 accept
 		ip daddr @allow_v4 accept
@@ -135,31 +141,17 @@ $([[ -n "$allow_ports" ]] && printf '\t\telements = { %s }\n' "$allow_ports")
 	}
 }
 EOF
-	if [[ "$LANTERN_FW_ISOLATE_JOBS" == 1 ]]; then
-		cat <<EOF
-table bridge $T_BRIDGE
-delete table bridge $T_BRIDGE
-table bridge $T_BRIDGE {
-	# Frames switched between two ports of the job bridge, i.e. job to job.
-	chain forward {
-		type filter hook forward priority filter; policy accept;
-		meta ibrname != "$ifc" accept
-		ether type arp accept
-		icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept
-		ether type ip ether daddr $LANTERN_MIRROR_MAC tcp dport 5000 accept
-		ether type ip ether saddr $LANTERN_MIRROR_MAC tcp sport 5000 accept
-		ether type ip ether daddr $LANTERN_NPM_MIRROR_MAC tcp dport 4873 accept
-		ether type ip ether saddr $LANTERN_NPM_MIRROR_MAC tcp sport 4873 accept
-		ether type ip ether daddr $LANTERN_PIP_MIRROR_MAC tcp dport 3141 accept
-		ether type ip ether saddr $LANTERN_PIP_MIRROR_MAC tcp sport 3141 accept
-		counter drop
-	}
-}
-EOF
-	fi
 }
 
 table_exists() { as_root --read nft list table "$1" "$2" >/dev/null 2>&1; }
+
+# remove_legacy_bridge_table: a pre-ADR-018 install left a "bridge
+# lantern_isolation" table matching mirror MACs; the design it implemented
+# is gone (see the header comment), so converge by dropping it if present.
+remove_legacy_bridge_table() {
+	table_exists bridge lantern_isolation && as_root nft delete table bridge lantern_isolation
+	return 0
+}
 
 case "$action" in
 render | apply)
@@ -175,25 +167,24 @@ render | apply)
 	trap 'rm -f "$tmp"' EXIT
 	printf '%s\n' "$rules" >"$tmp"
 	chmod 0644 "$tmp"
-	if [[ "$LANTERN_FW_ISOLATE_JOBS" != 1 ]] && table_exists bridge "$T_BRIDGE"; then
-		as_root nft delete table bridge "$T_BRIDGE"
-	fi
+	# Converge a host installed before ADR-018: the MAC-allowlist bridge
+	# table is gone from the design (isolation is now network membership,
+	# see internal/executor and lantern.sh's install_network), so drop any
+	# leftover table from an earlier install.
+	remove_legacy_bridge_table
 	as_root nft -c -f "$tmp" || die "nft rejected the generated ruleset (run with 'render' to inspect)"
 	as_root nft -f "$tmp"
-	log_ok "rules loaded (tables inet $T_INET$([[ "$LANTERN_FW_ISOLATE_JOBS" == 1 ]] && echo ", bridge $T_BRIDGE"))"
+	log_ok "rules loaded (table inet $T_INET)"
 	;;
 remove)
 	log_step "Removing the Lantern egress firewall"
-	for t in "inet $T_INET" "bridge $T_BRIDGE"; do
-		# shellcheck disable=SC2086 # "family name" pair
-		if table_exists $t; then as_root nft delete table $t; fi
-	done
+	table_exists inet "$T_INET" && as_root nft delete table inet "$T_INET"
+	remove_legacy_bridge_table
 	log_ok "Lantern tables removed"
 	;;
 show)
-	for t in "inet $T_INET" "bridge $T_BRIDGE"; do
-		# shellcheck disable=SC2086
-		as_root --read nft list table $t 2>/dev/null || log_info "table $t: not loaded"
-	done
+	as_root --read nft list table inet "$T_INET" 2>/dev/null || log_info "table inet $T_INET: not loaded"
+	table_exists bridge lantern_isolation &&
+		log_warn "table bridge lantern_isolation: still present from a pre-ADR-018 install; 'apply' removes it"
 	;;
 esac

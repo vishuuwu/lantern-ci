@@ -122,6 +122,12 @@ type Runner struct {
 	DockerHost string `json:"dockerHost,omitempty"`
 	// Network for job containers. Default "lantern" (created, isolated bridge).
 	Network string `json:"network,omitempty"`
+	// MirrorNetwork is a name prefix, not one network (ADR-018): a job that
+	// sets RegistryMirror, NpmMirror or PipMirror gets its own private,
+	// internal network named "<MirrorNetwork>-<runner id>", created at job
+	// start and removed at cleanup, joined only by that job and the mirrors
+	// it configured. Default "lantern-mirrors".
+	MirrorNetwork string `json:"mirrorNetwork,omitempty"`
 	// RegistryMirror passed to the inner dockerd, e.g. http://lantern-mirror:5000. "" = none.
 	RegistryMirror string `json:"registryMirror,omitempty"`
 	// NpmMirror is a pull-through npm/bun registry cache (Verdaccio),

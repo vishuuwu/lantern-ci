@@ -1029,6 +1029,11 @@ install_network() {
 	# without depending on docker's generated br-<id> name. The managed label
 	# and disabled inter-container traffic match what lanternd's executor
 	# creates, so one job cannot reach another.
+	#
+	# Pull-through mirror reachability (ADR-018) needs no second network
+	# here: lanternd's executor creates and tears down one private network
+	# per job that uses a mirror, entirely at runtime, so there is nothing
+	# for install to provision beyond this one job network.
 	args=(network create --driver bridge --label dev.lantern.component=network
 		--label dev.lantern.managed=true
 		-o "com.docker.network.bridge.name=$LANTERN_NETWORK_BRIDGE"
@@ -1463,6 +1468,15 @@ cmd_uninstall() {
 	log_step "Purging data"
 	if docker_read network inspect "${RV[NETWORK]}" >/dev/null 2>&1; then
 		docker_cmd network rm "${RV[NETWORK]}" || log_warn "could not remove network ${RV[NETWORK]}"
+	fi
+	# Per-job mirror networks (ADR-018) are created and torn down by lanternd
+	# itself as jobs start and finish; this only mops up any left behind by a
+	# daemon that was killed mid-job.
+	local leftover
+	leftover="$(docker_read network ls --filter label=dev.lantern.runner -q)"
+	if [[ -n "$leftover" ]]; then
+		# shellcheck disable=SC2086 # word-split on purpose: one ID per line
+		docker_cmd network rm $leftover || log_warn "could not remove some leftover per-job mirror networks"
 	fi
 	if docker_read container inspect "$LANTERN_MIRROR_NAME" >/dev/null 2>&1; then
 		docker_cmd rm -f "$LANTERN_MIRROR_NAME" || true

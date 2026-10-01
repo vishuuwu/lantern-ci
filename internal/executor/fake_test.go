@@ -48,16 +48,25 @@ type fakeDocker struct {
 	containers map[string]*fakeContainer
 	nextID     int
 
-	failNetCreate, failCreate, failStart, failStop, failRemove, failList error
+	failNetCreate, failNetConnect, failNetDisconnect, failNetRemove,
+	failCreate, failStart, failStop, failRemove, failList error
 	// failCreateAfterCreate creates the container but still returns an error,
 	// like a create call cut off after docker acted on it.
 	failCreateAfterCreate error
 
-	netCreates   []network.CreateOptions
-	stops        []string
-	removes      []string
-	eventFilters []events.ListOptions
-	streams      chan fakeStream // consumed one per Events call
+	netCreates     []network.CreateOptions
+	netConnects    []netConnect
+	netDisconnects []netConnect
+	netRemoves     []string
+	stops          []string
+	removes        []string
+	eventFilters   []events.ListOptions
+	streams        chan fakeStream // consumed one per Events call
+}
+
+type netConnect struct {
+	network, container string
+	links              []string
 }
 
 func newFakeDocker() *fakeDocker {
@@ -98,8 +107,52 @@ func (f *fakeDocker) NetworkCreate(_ context.Context, name string, o network.Cre
 		return network.CreateResponse{}, f.failNetCreate
 	}
 	f.netCreates = append(f.netCreates, o)
-	f.networks[name] = network.Inspect{Name: name, Driver: o.Driver, Options: o.Options, Labels: o.Labels}
+	f.networks[name] = network.Inspect{Name: name, Driver: o.Driver, Options: o.Options, Labels: o.Labels, Internal: o.Internal}
 	return network.CreateResponse{ID: "net-" + name}, nil
+}
+
+func (f *fakeDocker) NetworkConnect(_ context.Context, networkID, containerID string, cfg *network.EndpointSettings) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failNetConnect != nil {
+		return f.failNetConnect
+	}
+	if _, ok := f.networks[networkID]; !ok {
+		return notFound("network " + networkID)
+	}
+	var links []string
+	if cfg != nil {
+		links = cfg.Links
+	}
+	f.netConnects = append(f.netConnects, netConnect{network: networkID, container: containerID, links: links})
+	return nil
+}
+
+func (f *fakeDocker) NetworkDisconnect(_ context.Context, networkID, containerID string, _ bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failNetDisconnect != nil {
+		return f.failNetDisconnect
+	}
+	if _, ok := f.networks[networkID]; !ok {
+		return notFound("network " + networkID)
+	}
+	f.netDisconnects = append(f.netDisconnects, netConnect{network: networkID, container: containerID})
+	return nil
+}
+
+func (f *fakeDocker) NetworkRemove(_ context.Context, networkID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failNetRemove != nil {
+		return f.failNetRemove
+	}
+	if _, ok := f.networks[networkID]; !ok {
+		return notFound("network " + networkID)
+	}
+	delete(f.networks, networkID)
+	f.netRemoves = append(f.netRemoves, networkID)
+	return nil
 }
 
 func (f *fakeDocker) ImageInspect(_ context.Context, ref string, _ ...client.ImageInspectOption) (image.InspectResponse, error) {

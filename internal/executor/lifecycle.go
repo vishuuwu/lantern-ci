@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/mount"
+	"github.com/docker/docker/api/types/network"
 
 	"github.com/fastcode/lantern/internal/core"
 )
@@ -48,6 +50,8 @@ const (
 	envRunnerID       = "LANTERN_RUNNER_ID"
 	envDockerd        = "LANTERN_DOCKERD"
 	envRegistryMirror = "LANTERN_REGISTRY_MIRROR"
+	envNpmMirror      = "LANTERN_NPM_MIRROR"
+	envPipMirror      = "LANTERN_PIP_MIRROR"
 )
 
 // Start creates the job directory, applies the disk quota and starts the
@@ -115,6 +119,9 @@ func (e *Executor) Start(ctx context.Context, spec core.RunnerSpec) (core.Runner
 	containerID = resp.ID
 	for _, w := range resp.Warnings {
 		e.logger.Warn("docker create warning", "runner", spec.ID, "warning", w)
+	}
+	if err := e.setupMirrorNetwork(ctx, spec.ID, containerID); err != nil {
+		return fail(err)
 	}
 	if err := e.docker.ContainerStart(ctx, containerID, container.StartOptions{}); err != nil {
 		return fail(fmt.Errorf("start container: %w", err))
@@ -305,6 +312,12 @@ func (e *Executor) runnerEnv(spec core.RunnerSpec, runtime string) ([]string, er
 	if e.opts.RegistryMirror != "" {
 		reserved[envRegistryMirror] = e.opts.RegistryMirror
 	}
+	if e.opts.NpmMirror != "" {
+		reserved[envNpmMirror] = e.opts.NpmMirror
+	}
+	if e.opts.PipMirror != "" {
+		reserved[envPipMirror] = e.opts.PipMirror
+	}
 	for k, v := range reserved {
 		if _, clash := env[k]; clash {
 			e.logger.Warn("ignoring user-provided environment variable reserved by lantern", "runner", spec.ID, "name", k)
@@ -386,6 +399,9 @@ func (e *Executor) cleanup(ctx context.Context, containerID, jobDir string) erro
 		delete(e.peaks, containerID)
 		e.mu.Unlock()
 	}
+	if err := e.teardownMirrorNetwork(ctx, filepath.Base(jobDir)); err != nil {
+		errs = append(errs, err)
+	}
 	if err := os.RemoveAll(jobDir); err != nil {
 		if errors.Is(err, fs.ErrPermission) {
 			err = fmt.Errorf("%w (the inner dockerd leaves root-owned files; lanternd must run as root)", err)
@@ -465,6 +481,108 @@ func handleFromLabels(containerID string, labels map[string]string, fallbackStar
 		h.StartedAt = time.Unix(ts, 0)
 	}
 	return h, true
+}
+
+// hasMirrors reports whether any pull-through mirror is configured, which
+// gates whether a per-job mirror network (ADR-018) is ever created.
+func (e *Executor) hasMirrors() bool {
+	return len(e.mirrorHostnames()) > 0
+}
+
+// mirrorHostnames returns the docker container name of each configured
+// mirror (RegistryMirror/NpmMirror/PipMirror), deduplicated. A job's dockerd
+// resolves LANTERN_REGISTRY_MIRROR/NPM_MIRROR/PIP_MIRROR by the mirror's
+// docker-managed container name (SPEC.md), so that hostname is also the
+// container name NetworkConnect joins to this job's private mirror network.
+func (e *Executor) mirrorHostnames() []string {
+	var hosts []string
+	seen := map[string]struct{}{}
+	for _, raw := range []string{e.opts.RegistryMirror, e.opts.NpmMirror, e.opts.PipMirror} {
+		host := mirrorHostname(raw)
+		if host == "" {
+			continue
+		}
+		if _, dup := seen[host]; dup {
+			continue
+		}
+		seen[host] = struct{}{}
+		hosts = append(hosts, host)
+	}
+	return hosts
+}
+
+// mirrorHostname extracts the container-name host from a mirror URL such as
+// "http://lantern-mirror:5000" or
+// "http://lantern-pip-mirror:3141/root/pypi/+simple/". "" if rawURL is empty
+// or has no host.
+func mirrorHostname(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
+// mirrorNetworkName is this one runner's own, private mirror network
+// (ADR-018): named deterministically from the runner ID so cleanup can find
+// it again without extra state.
+func (e *Executor) mirrorNetworkName(runnerID string) string {
+	return e.opts.MirrorNetwork + "-" + runnerID
+}
+
+// setupMirrorNetwork gives this one runner a private network shared with no
+// other job, joins every configured mirror to it, and connects the runner
+// container itself. ADR-018's isolation rests entirely on network
+// membership: two runners are never on a network together, so an
+// icc=false/--link exception (confirmed, against a real docker daemon, not
+// to actually bypass icc=false on a user-defined network in current docker)
+// is neither needed nor relied on; this network is left at docker's default
+// icc=true, which only ever matters between the runner and the mirrors
+// actually joined to it.
+func (e *Executor) setupMirrorNetwork(ctx context.Context, runnerID, containerID string) error {
+	hosts := e.mirrorHostnames()
+	if len(hosts) == 0 {
+		return nil
+	}
+	name := e.mirrorNetworkName(runnerID)
+	_, err := e.docker.NetworkCreate(ctx, name, network.CreateOptions{
+		Driver:   "bridge",
+		Internal: true, // no route out: mirrors reach their uplinks over their other, separate network attachment.
+		Labels:   map[string]string{LabelManaged: "true", LabelRunner: runnerID},
+	})
+	if err != nil {
+		return fmt.Errorf("create mirror network %q: %w", name, err)
+	}
+	if err := e.docker.NetworkConnect(ctx, name, containerID, nil); err != nil {
+		return fmt.Errorf("join mirror network %q: %w", name, err)
+	}
+	for _, host := range hosts {
+		if err := e.docker.NetworkConnect(ctx, name, host, nil); err != nil {
+			return fmt.Errorf("join mirror %q to network %q: %w", host, name, err)
+		}
+	}
+	return nil
+}
+
+// teardownMirrorNetwork disconnects every configured mirror from runnerID's
+// private network and removes it. Best effort and idempotent: a network
+// that was never created (no mirror configured, or Start failed before
+// creating it) is not an error.
+func (e *Executor) teardownMirrorNetwork(ctx context.Context, runnerID string) error {
+	name := e.mirrorNetworkName(runnerID)
+	for _, host := range e.mirrorHostnames() {
+		err := e.docker.NetworkDisconnect(ctx, name, host, true)
+		if err != nil && !cerrdefs.IsNotFound(err) {
+			e.logger.Warn("disconnect mirror from private network", "runner", runnerID, "mirror", host, "network", name, "err", err)
+		}
+	}
+	if err := e.docker.NetworkRemove(ctx, name); err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("remove mirror network %q: %w", name, err)
+	}
+	return nil
 }
 
 func shortID(id string) string {

@@ -138,7 +138,8 @@ func TestPreflight(t *testing.T) {
 		require.Equal(t, "true", nc.Labels[LabelManaged])
 		require.DirExists(t, h.jobs)
 
-		// Second preflight reuses the network.
+		// Second preflight reuses the network. The mirror network (ADR-018)
+		// is per-job, created at Start, not here.
 		require.NoError(t, h.e.Preflight(context.Background()))
 		require.Len(t, h.docker.netCreates, 1)
 	})
@@ -339,6 +340,121 @@ func TestStartVariants(t *testing.T) {
 	})
 }
 
+// TestMirrorNetwork covers ADR-018: a job joins MirrorNetwork, with an
+// explicit Docker link per configured mirror, only when a mirror is
+// configured; it never links to another job.
+// TestMirrorNetwork covers ADR-018: a runner that uses a mirror gets its
+// own private network, joined only by that runner and the mirrors it uses;
+// no two runners ever share a mirror network, torn down on cleanup.
+func TestMirrorNetwork(t *testing.T) {
+	t.Run("no mirrors configured: no network created or joined", func(t *testing.T) {
+		h := newHarness(t, func(o *Options) { o.RegistryMirror = "" })
+		spec := testSpec("lnt-demo-10000001")
+		_, err := h.e.Start(context.Background(), spec)
+		require.NoError(t, err)
+		require.Len(t, h.docker.netCreates, 1, "only the job network, from Preflight")
+		require.Empty(t, h.docker.netConnects)
+
+		require.NoError(t, h.e.Remove(context.Background(), spec.ID))
+		require.Empty(t, h.docker.netRemoves, "nothing to tear down")
+	})
+
+	t.Run("registry mirror only: a private network joining the runner and the mirror", func(t *testing.T) {
+		h := newHarness(t, nil) // harness default sets RegistryMirror=http://mirror.invalid:5000
+		spec := testSpec("lnt-demo-10000002")
+		_, err := h.e.Start(context.Background(), spec)
+		require.NoError(t, err)
+
+		wantNet := DefaultMirrorNetwork + "-" + spec.ID
+		require.Len(t, h.docker.netCreates, 2, "the job network (Preflight) plus this runner's private mirror network")
+		nc := h.docker.netCreates[1]
+		require.True(t, nc.Internal, "no route out: mirrors reach their own uplink elsewhere")
+		require.Contains(t, h.docker.networks, wantNet)
+
+		c := h.docker.container(spec.ID)
+		require.Len(t, h.docker.netConnects, 2)
+		require.ElementsMatch(t, []netConnect{
+			{network: wantNet, container: c.id},
+			{network: wantNet, container: "mirror.invalid"},
+		}, h.docker.netConnects)
+
+		// Cleanup disconnects the mirror and removes the private network.
+		require.NoError(t, h.e.Remove(context.Background(), spec.ID))
+		require.Equal(t, []netConnect{{network: wantNet, container: "mirror.invalid"}}, h.docker.netDisconnects)
+		require.Equal(t, []string{wantNet}, h.docker.netRemoves)
+	})
+
+	t.Run("all three mirrors: the runner plus each distinct mirror host join", func(t *testing.T) {
+		h := newHarness(t, func(o *Options) {
+			o.RegistryMirror = "http://lantern-mirror:5000"
+			o.NpmMirror = "http://lantern-npm-mirror:4873"
+			o.PipMirror = "http://lantern-npm-mirror:4873/pypi" // same host as npm: deduped
+		})
+		spec := testSpec("lnt-demo-10000003")
+		_, err := h.e.Start(context.Background(), spec)
+		require.NoError(t, err)
+
+		wantNet := DefaultMirrorNetwork + "-" + spec.ID
+		var joined []string
+		for _, nc := range h.docker.netConnects {
+			require.Equal(t, wantNet, nc.network)
+			joined = append(joined, nc.container)
+		}
+		c := h.docker.container(spec.ID)
+		require.ElementsMatch(t, []string{c.id, "lantern-mirror", "lantern-npm-mirror"}, joined)
+
+		// The runner entrypoint protocol env vars are also set.
+		require.Contains(t, c.cfg.Env, "LANTERN_REGISTRY_MIRROR=http://lantern-mirror:5000")
+		require.Contains(t, c.cfg.Env, "LANTERN_NPM_MIRROR=http://lantern-npm-mirror:4873")
+		require.Contains(t, c.cfg.Env, "LANTERN_PIP_MIRROR=http://lantern-npm-mirror:4873/pypi")
+	})
+
+	t.Run("two runners using the same mirror never share a network", func(t *testing.T) {
+		h := newHarness(t, nil)
+		specA := testSpec("lnt-demo-10000004")
+		specB := testSpec("lnt-demo-10000005")
+		_, err := h.e.Start(context.Background(), specA)
+		require.NoError(t, err)
+		_, err = h.e.Start(context.Background(), specB)
+		require.NoError(t, err)
+
+		require.Len(t, h.docker.netCreates, 3, "the job network (Preflight) plus one private mirror network per runner")
+		netA := DefaultMirrorNetwork + "-" + specA.ID
+		netB := DefaultMirrorNetwork + "-" + specB.ID
+		require.NotEqual(t, netA, netB)
+		require.Contains(t, h.docker.networks, netA)
+		require.Contains(t, h.docker.networks, netB)
+	})
+
+	t.Run("custom mirror network prefix is used", func(t *testing.T) {
+		h := newHarness(t, func(o *Options) { o.MirrorNetwork = "custom-mirrors" })
+		spec := testSpec("lnt-demo-10000006")
+		_, err := h.e.Start(context.Background(), spec)
+		require.NoError(t, err)
+		require.Contains(t, h.docker.networks, "custom-mirrors-"+spec.ID)
+	})
+
+	t.Run("mirror network creation failure cleans up the container", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.docker.failNetCreate = errors.New("pool exhausted")
+		_, err := h.e.Start(context.Background(), testSpec("lnt-demo-10000007"))
+		require.ErrorContains(t, err, "pool exhausted")
+		require.Zero(t, h.docker.count())
+	})
+
+	t.Run("teardown tolerates a network that was never created", func(t *testing.T) {
+		h := newHarness(t, func(o *Options) { o.RegistryMirror = "" })
+		spec := testSpec("lnt-demo-10000008")
+		_, err := h.e.Start(context.Background(), spec)
+		require.NoError(t, err)
+		// A mirror now gets configured only in opts after Start already ran
+		// without one; Remove must not fail even though no network for this
+		// runner was ever created.
+		h.e.opts.RegistryMirror = "http://mirror.invalid:5000"
+		require.NoError(t, h.e.Remove(context.Background(), spec.ID))
+	})
+}
+
 func TestStartFailuresCleanUp(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -355,6 +471,7 @@ func TestStartFailuresCleanUp(t *testing.T) {
 		{name: "image missing", setup: func(h *harness) { h.docker.images = nil }, errSub: "image runner:test not found; run `lantern.sh build`"},
 		{name: "quota fails", setup: func(h *harness) { h.quota.setErr = errors.New("EDQUOT") }, errSub: "EDQUOT"},
 		{name: "create fails", setup: func(h *harness) { h.docker.failCreate = errors.New("bad mount") }, errSub: "create container: bad mount", quotaUsed: true},
+		{name: "mirror network connect fails", setup: func(h *harness) { h.docker.failNetConnect = errors.New("link target missing") }, errSub: "join mirror network", quotaUsed: true},
 		{name: "start fails", setup: func(h *harness) { h.docker.failStart = errors.New("sysbox error") }, errSub: "start container: sysbox error", quotaUsed: true},
 	}
 	for _, tt := range tests {

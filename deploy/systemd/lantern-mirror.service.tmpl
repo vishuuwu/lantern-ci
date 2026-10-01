@@ -1,9 +1,12 @@
 # Rendered by lantern.sh from deploy/systemd/lantern-mirror.service.tmpl.
 # Docker Hub pull-through cache for job dockerds. It publishes no host port:
 # it is reachable only on the "@@NETWORK@@" docker network as
-# http://@@MIRROR_NAME@@:5000 (set runner.registryMirror to that URL).
-# Optional upstream credentials (avoid Hub rate limits) go in
-# @@ETC_DIR@@/mirror.env as REGISTRY_PROXY_USERNAME / REGISTRY_PROXY_PASSWORD.
+# http://@@MIRROR_NAME@@:5000 (set runner.registryMirror to that URL). A job
+# that uses it gets a private per-job network joining it to this one
+# container, created and torn down by lanternd's executor at runtime
+# (ADR-018) — nothing for this unit to set up for that. Optional upstream
+# credentials (avoid Hub rate limits) go in @@ETC_DIR@@/mirror.env as
+# REGISTRY_PROXY_USERNAME / REGISTRY_PROXY_PASSWORD.
 [Unit]
 Description=Lantern registry pull-through mirror
 Documentation=file://@@LIBDIR@@/docs/operations.md
@@ -17,7 +20,7 @@ Type=exec
 ExecStartPre=-@@DOCKER@@ rm -f @@MIRROR_NAME@@
 ExecStartPre=@@DOCKER@@ network inspect @@NETWORK@@ --format "network {{.Name}} ok"
 ExecStart=@@DOCKER@@ run --rm --name @@MIRROR_NAME@@ \
-  --network @@NETWORK@@ --mac-address @@MIRROR_MAC@@ \
+  --network @@NETWORK@@ \
   --label dev.lantern.component=mirror \
   --memory 512m --pids-limit 512 \
   --read-only --tmpfs /tmp \

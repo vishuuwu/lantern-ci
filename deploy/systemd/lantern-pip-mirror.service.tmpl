@@ -3,9 +3,11 @@
 # PyPI). It publishes no host port: it is reachable only on the
 # "@@NETWORK@@" docker network as
 # http://@@PIP_MIRROR_NAME@@:3141/root/pypi/+simple/ (set runner.pipMirror to
-# that URL). Pass-through + cache only: root/pypi is devpi's own mirror
-# index type, which only proxies and caches PyPI; nothing here accepts
-# uploads.
+# that URL). A job that uses it gets a private per-job network joining it to
+# this one container, created and torn down by lanternd's executor at
+# runtime (ADR-018) — nothing for this unit to set up for that. Pass-through
+# + cache only: root/pypi is devpi's own mirror index type, which only
+# proxies and caches PyPI; nothing here accepts uploads.
 #
 # Storage growth is bounded separately, not by this unit: see
 # lantern-package-cache-prune.service/.timer.
@@ -29,7 +31,7 @@ ExecStartPre=@@DOCKER@@ network inspect @@NETWORK@@ --format "network {{.Name}} 
 ExecStartPre=/usr/bin/install -d -m 0755 @@DATA_DIR@@/pip-mirror
 ExecStartPre=/usr/bin/chown 10002:10002 @@DATA_DIR@@/pip-mirror
 ExecStart=@@DOCKER@@ run --rm --name @@PIP_MIRROR_NAME@@ \
-  --network @@NETWORK@@ --mac-address @@PIP_MIRROR_MAC@@ \
+  --network @@NETWORK@@ \
   --label dev.lantern.component=pip-mirror \
   --memory 512m --pids-limit 512 \
   --tmpfs /tmp \

@@ -55,7 +55,7 @@ On a public repository, anyone can open a PR. By default GitHub runs fork PR wor
 
 Without a firewall, a job can reach anything the host can: the LAN, other containers' published ports, services bound to the host, and the cloud metadata endpoint (169.254.169.254, which on cloud VMs hands out instance credentials).
 
-`lantern install --with-firewall` loads nftables rules for the job bridge (`lantern0`), in dedicated tables that never touch Docker's or anyone else's rules:
+`lantern install --with-firewall` loads nftables rules for the job bridge (`lantern0`), in a dedicated table that never touches Docker's or anyone else's rules:
 
 | Traffic from jobs | Verdict |
 |---|---|
@@ -64,14 +64,29 @@ Without a firewall, a job can reach anything the host can: the LAN, other contai
 | RFC1918, CGNAT (100.64/10), loopback, link-local incl. metadata, multicast, reserved, IPv6 ULA/link-local | **reject** |
 | Host services (any port on any host address) | **reject**, except `LANTERN_FW_ALLOW_TCP_PORTS` |
 | Specific internal CIDRs you need (package proxy, artifact store) | allow via `LANTERN_FW_ALLOW_CIDRS` |
-| Another job container on the bridge | **drop** (`LANTERN_FW_ISOLATE_JOBS=1`) |
-| The registry mirror (pinned MAC, port 5000) | allow |
 
 Limits of the firewall:
 
 - It does not stop exfiltration to the internet; nothing short of an allowlist proxy does.
-- Job isolation relies on the mirror's pinned MAC. A job that forges that MAC in its own network namespace could at most inject traffic on port 5000.
 - IPv6 is covered by the blocklist, but the job network is IPv4 by default.
+
+**Job-to-job isolation and mirror reachability are not firewall rules; they are network membership (ADR-018).** An earlier design tried to allow mirror traffic with a second nftables table (`bridge lantern_isolation`) matching the mirrors' pinned MAC addresses. Confirmed live: that table's own rules matched and accepted correctly, and traffic still never arrived, because Docker's own `enable_icc=false` enforcement is a *separate* table at the same netfilter hook — nftables evaluates every table at a hook independently, and an accept in one table cannot override a drop reached in another. It was also weaker than it looked: anything already inside the job network namespace could set its own MAC to a mirror's pinned address.
+
+A second attempt (keep one shared mirror network but reopen it per-job with Docker's own `--link` exception to `enable_icc=false`) was built and tested against a real docker daemon before being adopted here, and **failed**: on current Docker, `docker network connect --link` on a user-defined, `enable_icc=false` network adds the container-name alias but does **not** reopen the firewall path — the connection still timed out. That ruled out every design that relies on a single shared network plus *some* exception mechanism to keep two jobs apart on it.
+
+The design that actually works, verified the same way, needs no exception mechanism at all:
+
+- The job network (`lantern`, `enable_icc=false`) is where a job's dockerd lives and where the egress table above applies. Two job containers on it can never reach each other — Docker's own default-deny, unconditional. Unchanged by ADR-018.
+- A job that sets `runner.registryMirror`/`npmMirror`/`pipMirror` gets **its own private network**, created by `lanternd`'s executor the moment the job starts and removed the moment it ends — named `<runner.mirrorNetwork>-<runner id>` (default prefix `lantern-mirrors`), `--internal` (no route out: the mirrors reach the real npm registry/PyPI/Docker Hub over their separate, unchanged `lantern` attachment, never over this one). Only that one job container and the mirrors it actually uses ever join it.
+- No two jobs are ever members of the same mirror network, so job-to-job isolation holds **by construction**, not by a firewall rule: there is no shared link-layer segment for a drop rule to police in the first place. This is why the network's own `enable_icc` can stay at Docker's default (enabled) — the only parties ever on it are the one job and the mirrors it is supposed to reach.
+- A repository with no mirror configured never gets a mirror network at all.
+
+| Question | Answer |
+|---|---|
+| Can a job reach a mirror it has configured? | Yes — it is a member of that mirror's container on its own private network. |
+| Can a job reach a mirror it has **not** configured? | No — that mirror was never joined to this job's network. |
+| Can a job reach another job's container, on any network? | No — jobs never share a network; `lantern` itself is also `enable_icc=false`. |
+| Does a mirror get a route to the internet through a job's private network? | No — each is `--internal`; mirrors keep their own separate `lantern` attachment for that. |
 
 ### 5. Supply chain
 

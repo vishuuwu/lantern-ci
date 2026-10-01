@@ -141,6 +141,10 @@ type resolvedSummary struct {
 	Image           string   `json:"image"`
 	Runtime         string   `json:"runtime"`
 	Network         string   `json:"network"`
+	MirrorNetwork   string   `json:"mirrorNetwork"`
+	RegistryMirror  string   `json:"registryMirror,omitempty"`
+	NpmMirror       string   `json:"npmMirror,omitempty"`
+	PipMirror       string   `json:"pipMirror,omitempty"`
 	Quota           string   `json:"quota"`
 	Profiles        []string `json:"profiles"`
 	Warnings        []string `json:"warnings"`
@@ -163,6 +167,8 @@ func summarize(r resolved) resolvedSummary {
 		DataDir:                      c.DataDir, StateDB: c.StateDB, Socket: c.Socket, MetricsAddr: c.MetricsAddr,
 		Credentials: c.CredentialsDir, ReposDir: c.ReposDir,
 		Image: c.Runner.Image, Runtime: c.Runner.Runtime, Network: c.Runner.Network,
+		MirrorNetwork: c.Runner.MirrorNetwork, RegistryMirror: c.Runner.RegistryMirror,
+		NpmMirror: c.Runner.NpmMirror, PipMirror: c.Runner.PipMirror,
 		Quota: c.Disk.Quota, Warnings: r.warnings,
 		ConsoleAddr: c.Console.Addr, ConsoleKey: c.Console.KeyFile,
 		Instance: c.Instance,

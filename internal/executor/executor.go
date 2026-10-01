@@ -69,6 +69,12 @@ const sysboxRuntime = "sysbox-runc"
 // DefaultNetwork is used when Options.Network is empty.
 const DefaultNetwork = "lantern"
 
+// DefaultMirrorNetwork is used when Options.MirrorNetwork is empty. It is a
+// name prefix, not a network itself: each runner that uses a mirror gets its
+// own private network named "<MirrorNetwork>-<runnerID>"; see ADR-018 and
+// docs/security.md.
+const DefaultMirrorNetwork = "lantern-mirrors"
+
 const (
 	defaultStopGrace        = 30 * time.Second
 	defaultWatchdogInterval = 15 * time.Second
@@ -96,8 +102,24 @@ type Options struct {
 	Runtime string
 	// Network is the bridge network for runners. "" = DefaultNetwork.
 	Network string
+	// MirrorNetwork names a per-runner private network (ADR-018), one of
+	// which is created on demand for any runner that uses at least one of
+	// RegistryMirror/NpmMirror/PipMirror, named "<MirrorNetwork>-<runnerID>".
+	// It carries only that one runner and the mirrors it uses: no two
+	// runners are ever on the same mirror network, so isolation between jobs
+	// is by construction (there is no shared network to police), and the
+	// network itself needs no icc=false/link exception, which a real docker
+	// daemon confirmed does not bypass icc=false for a user-defined network.
+	// "" = DefaultMirrorNetwork.
+	MirrorNetwork string
 	// RegistryMirror is passed to the inner dockerd.
 	RegistryMirror string
+	// NpmMirror and PipMirror are pull-through package mirror URLs passed to
+	// the runner entrypoint (LANTERN_NPM_MIRROR / LANTERN_PIP_MIRROR); their
+	// hostname is also used to link the job to that mirror over
+	// MirrorNetwork.
+	NpmMirror string
+	PipMirror string
 	// OOMScoreAdj for runner containers.
 	OOMScoreAdj int
 	// StopGrace is how long a runner gets between SIGTERM and SIGKILL.
@@ -133,6 +155,9 @@ type dockerAPI interface {
 	Info(ctx context.Context) (system.Info, error)
 	NetworkInspect(ctx context.Context, networkID string, options network.InspectOptions) (network.Inspect, error)
 	NetworkCreate(ctx context.Context, name string, options network.CreateOptions) (network.CreateResponse, error)
+	NetworkConnect(ctx context.Context, networkID, containerID string, config *network.EndpointSettings) error
+	NetworkDisconnect(ctx context.Context, networkID, containerID string, force bool) error
+	NetworkRemove(ctx context.Context, networkID string) error
 	ImageInspect(ctx context.Context, imageID string, opts ...client.ImageInspectOption) (image.InspectResponse, error)
 	ContainerCreate(ctx context.Context, config *container.Config, hostConfig *container.HostConfig, networkingConfig *network.NetworkingConfig, platform *ocispec.Platform, containerName string) (container.CreateResponse, error)
 	ContainerStart(ctx context.Context, containerID string, options container.StartOptions) error
@@ -213,6 +238,9 @@ func newExecutor(opts Options, api dockerAPI, quota core.Quota, clock Clock, log
 	}
 	if opts.Network == "" {
 		opts.Network = DefaultNetwork
+	}
+	if opts.MirrorNetwork == "" {
+		opts.MirrorNetwork = DefaultMirrorNetwork
 	}
 	if opts.Instance == "" {
 		opts.Instance = DefaultInstance

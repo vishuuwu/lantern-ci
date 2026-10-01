@@ -27,6 +27,7 @@ const (
 	DefaultImage             = "lantern-runner:local"
 	DefaultDockerHost        = "unix:///var/run/docker.sock"
 	DefaultNetwork           = "lantern"
+	DefaultMirrorNetwork     = "lantern-mirrors"
 	DefaultProfile           = "default"
 	DefaultInstance          = "default"
 	defaultCPUWeight         = 25
@@ -188,6 +189,7 @@ type ResolvedRunner struct {
 	Runtime        string // RuntimeSysbox, RuntimePrivileged or RuntimeNone
 	DockerHost     string
 	Network        string
+	MirrorNetwork  string
 	RegistryMirror string
 	NpmMirror      string
 	PipMirror      string
@@ -506,6 +508,7 @@ func (r *resolver) runner() ResolvedRunner {
 		Image:          orStr(c.Image, DefaultImage),
 		DockerHost:     orStr(c.DockerHost, DefaultDockerHost),
 		Network:        orStr(c.Network, DefaultNetwork),
+		MirrorNetwork:  orStr(c.MirrorNetwork, DefaultMirrorNetwork),
 		RegistryMirror: c.RegistryMirror,
 		NpmMirror:      c.NpmMirror,
 		PipMirror:      c.PipMirror,
