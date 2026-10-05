@@ -198,10 +198,10 @@ table.t td .help.run-reason{overflow-wrap:anywhere;min-width:16ch;max-width:48ch
 .run-commit-sha a{color:inherit;text-decoration:none}
 .run-commit-sha a:hover{text-decoration:underline}
 .run-commit-msg{color:var(--body-strong);overflow-wrap:anywhere}
-.run-workflows{padding-left:var(--s-md)}
-.run-wf{background:var(--surface-soft);border:1px solid var(--hairline);border-radius:var(--r-md);padding:var(--s-sm) var(--s-md)}
-.run-wf-head{margin-bottom:6px}
-.run-wf-head b{font-size:13px}
+.run-wf-link{display:inline-flex;align-items:center;gap:6px;color:var(--ink);text-decoration:none;font-weight:600;font-size:13px}
+.run-wf-link:hover{text-decoration:underline}
+table.t.run-jobs tr.run-divider td{background:var(--surface-card);padding-top:8px;padding-bottom:8px}
+table.t.run-jobs tr.run-job-nested td.first{padding-left:calc(12px + var(--s-md))}
 
 /* states */
 .state{display:grid;place-items:center;text-align:center;gap:var(--s-md);padding:var(--s-xxl) var(--s-lg)}
