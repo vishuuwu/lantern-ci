@@ -605,3 +605,12 @@ func TestResolveInstance(t *testing.T) {
 	_, err = Parse([]byte("instance: Prod_1\n"))
 	require.ErrorContains(t, err, `instance: "Prod_1" must be a lowercase DNS label`)
 }
+
+func TestSliceIOPressureDefaultAndValidation(t *testing.T) {
+	r, _, err := Resolve(Config{}, hostFacts())
+	require.NoError(t, err)
+	require.Equal(t, 20.0, r.Resources.MaxSliceIOPressure)
+
+	require.ErrorContains(t, Config{Resources: Resources{MaxSliceIOPressure: 101}}.Validate(), "resources.maxSliceIOPressure")
+	require.NoError(t, Config{Resources: Resources{MaxSliceIOPressure: -1}}.Validate(), "negative disables the gate")
+}

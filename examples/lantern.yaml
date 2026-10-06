@@ -73,6 +73,12 @@ resources:
   # trigger with the local disk actually idle.
   maxIOPressure: 40
   maxCPUPressure: 0
+  # Thrash guard: hold new jobs while lantern.slice's OWN avg60 IO pressure
+  # is above this. Catches jobs refaulting each other's page cache out of a
+  # too-small slice, which the device busy% gate below can miss. Scoped to the
+  # slice, so unrelated host I/O cannot trip it. "" or 0 = default 20; a
+  # negative value disables it.
+  maxSliceIOPressure: 20
   # PRIMARY disk I/O gate (ADR-015): live busy% of the whole block device
   # backing dataDir, from /proc/diskstats, sampled once per admission tick.
   # "" or 0 = default 80 (NVMe queues run deep; 80% leaves headroom before

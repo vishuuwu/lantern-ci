@@ -168,7 +168,7 @@ func TestLimitsFrom(t *testing.T) {
 		DiskStopPercent: 85, DiskMinFree: 20 * gi, MinFreeInodesPercent: 5,
 		MaxMemoryPressure: 20, MaxIOPressure: 40,
 		MemorySafetyMargin: 2 * gi, MemoryMaxCeiling: 16 * gi, MemoryCeilingInterval: 4 * time.Second,
-		MaxDeviceIOBusyPercent: 80,
+		MaxDeviceIOBusyPercent: 80, MaxSliceIOPressure: 20,
 	}, LimitsFrom(r))
 }
 

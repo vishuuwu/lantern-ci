@@ -138,6 +138,7 @@ func (c Config) Validate() error {
 		{"resources.maxMemoryPressure", r.MaxMemoryPressure},
 		{"resources.maxIOPressure", r.MaxIOPressure},
 		{"resources.maxCPUPressure", r.MaxCPUPressure},
+		{"resources.maxSliceIOPressure", r.MaxSliceIOPressure},
 	} {
 		if f.v > 100 {
 			fail("%s: %g exceeds 100 (PSI is a percentage)", f.name, f.v)

@@ -284,14 +284,19 @@ func (p *Probe) readPSI(resource string) (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("read %s pressure: %w", resource, err)
 	}
-	// "some avg10=1.23 avg60=0.50 avg300=0.10 total=12345"
+	return parseSomePressure(b, resource, "avg10")
+}
+
+// parseSomePressure extracts one "some" window (avg10, avg60, avg300) from a
+// pressure file: "some avg10=1.23 avg60=0.50 avg300=0.10 total=12345".
+func parseSomePressure(b []byte, resource, window string) (float64, error) {
 	for line := range strings.Lines(string(b)) {
 		fields := strings.Fields(line)
 		if len(fields) < 2 || fields[0] != "some" {
 			continue
 		}
 		for _, kv := range fields[1:] {
-			if v, ok := strings.CutPrefix(kv, "avg10="); ok {
+			if v, ok := strings.CutPrefix(kv, window+"="); ok {
 				f, err := strconv.ParseFloat(v, 64)
 				if err != nil {
 					return 0, fmt.Errorf("parse %s pressure %q: %w", resource, kv, err)
@@ -300,7 +305,7 @@ func (p *Probe) readPSI(resource string) (float64, error) {
 			}
 		}
 	}
-	return 0, fmt.Errorf("%s pressure: no \"some avg10\" field", resource)
+	return 0, fmt.Errorf("%s pressure: no \"some %s\" field", resource, window)
 }
 
 // Disk reports usage of the filesystem holding path the way df does: used

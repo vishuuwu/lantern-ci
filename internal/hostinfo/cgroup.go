@@ -44,6 +44,20 @@ func (p *Probe) SliceMemoryUsage() (int64, error) {
 	return current, nil
 }
 
+// SliceIOPressure is the slice's own avg60 "some" IO pressure (io.pressure
+// in its cgroup). Unlike host-wide /proc/pressure/io it counts only tasks in
+// the slice, so a neighbor's network-mount waits cannot trip it (ADR-016).
+func (p *Probe) SliceIOPressure() (float64, error) {
+	if p.slice == "" {
+		return 0, fmt.Errorf("slice io pressure: no slice configured: %w", ErrNoCgroup)
+	}
+	b, err := os.ReadFile(p.path(filepath.Join("/sys/fs/cgroup", SlicePath(p.slice), "io.pressure")))
+	if err != nil {
+		return 0, fmt.Errorf("slice %s io pressure: %w", p.slice, err)
+	}
+	return parseSomePressure(b, "slice "+p.slice+" io", "avg60")
+}
+
 // ContainerMemoryPeak reads a running container's memory.peak. The cgroup
 // is removed when the container exits, so callers must sample it.
 func (p *Probe) ContainerMemoryPeak(containerID string) (int64, error) {

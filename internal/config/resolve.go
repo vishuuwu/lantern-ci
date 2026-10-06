@@ -40,6 +40,7 @@ const (
 	// headroom before jobs actually start stalling on queue depth, while
 	// still catching genuine local contention well before the device is
 	// pinned at 100%.
+	defaultMaxSliceIOPressure     = 20
 	defaultMaxDeviceIOBusyPercent = 80
 	defaultOOMScoreAdj            = 800
 	defaultMaxRunners             = 64
@@ -171,8 +172,11 @@ type ResolvedResources struct {
 	// disables the check (host-wide PSI still applies as the fallback when
 	// the device is unresolved, unless MaxIOPressure is also <= 0).
 	MaxDeviceIOBusyPercent float64
-	OOMScoreAdj            int
-	MaxRunners             int
+	// MaxSliceIOPressure is the thrash gate (avg60 "some" of the slice's own
+	// io.pressure). <= 0 disables the check.
+	MaxSliceIOPressure float64
+	OOMScoreAdj        int
+	MaxRunners         int
 	// MemorySafetyMargin, MemoryMaxCeiling and MemoryCeilingInterval
 	// configure the elastic ceiling above MemoryBudget (the floor); see
 	// ADR-013 and internal/admission.
@@ -390,6 +394,7 @@ func (r *resolver) resources() ResolvedResources {
 		MaxIOPressure:          orFloat(c.MaxIOPressure, defaultMaxIOPressure),
 		MaxCPUPressure:         c.MaxCPUPressure,
 		MaxDeviceIOBusyPercent: orFloat(c.MaxDeviceIOBusyPercent, defaultMaxDeviceIOBusyPercent),
+		MaxSliceIOPressure:     orFloat(c.MaxSliceIOPressure, defaultMaxSliceIOPressure),
 		OOMScoreAdj:            orInt(c.OOMScoreAdj, defaultOOMScoreAdj),
 		MaxRunners:             orInt(c.MaxRunners, defaultMaxRunners),
 	}

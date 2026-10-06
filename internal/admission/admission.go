@@ -55,6 +55,11 @@ type Limits struct {
 	// it. MaxIOPressure (host-wide PSI) is used instead whenever the device
 	// cannot be resolved, or has no busy% sample yet.
 	MaxDeviceIOBusyPercent float64
+	// MaxSliceIOPressure holds new jobs while lantern.slice's own avg60
+	// "some" IO pressure exceeds it: the thrash signal, since memory-induced
+	// page-cache refaults show up as slice IO pressure, not device busy%.
+	// <= 0 disables it.
+	MaxSliceIOPressure float64
 }
 
 // LimitsFrom extracts admission limits from a resolved configuration.
@@ -70,6 +75,7 @@ func LimitsFrom(r config.Resolved) Limits {
 		MaxIOPressure:          r.Resources.MaxIOPressure,
 		MaxCPUPressure:         r.Resources.MaxCPUPressure,
 		MaxDeviceIOBusyPercent: r.Resources.MaxDeviceIOBusyPercent,
+		MaxSliceIOPressure:     r.Resources.MaxSliceIOPressure,
 		MemorySafetyMargin:     r.Resources.MemorySafetyMargin,
 		MemoryMaxCeiling:       r.Resources.MemoryMaxCeiling,
 		MemoryCeilingInterval:  r.Resources.MemoryCeilingInterval,
@@ -108,13 +114,15 @@ type Admitter struct {
 
 	changed chan struct{}
 
-	probeMu    sync.Mutex
-	disk       diskReading
-	psi        psiReading
-	memUse     memReading
-	psiFailed  bool
-	diskFailed bool
-	memFailed  bool
+	probeMu     sync.Mutex
+	disk        diskReading
+	psi         psiReading
+	memUse      memReading
+	sliceIO     sliceIOReading
+	psiFailed   bool
+	diskFailed  bool
+	memFailed   bool
+	sliceFailed bool
 
 	// device is the whole block device resolved to back DataDir ("" = could
 	// not be resolved, or the probe has no DeviceResolver capability); see
@@ -176,6 +184,12 @@ type memReading struct {
 	err  error
 }
 
+type sliceIOReading struct {
+	at  time.Time
+	v   float64
+	err error
+}
+
 // deviceReading is the cached result of the device I/O busy% probe. err is
 // set both when the device is unresolved (no DeviceResolver capability, or
 // resolution failed) and on transient read failures; either way the caller
@@ -197,6 +211,12 @@ type SliceMemoryProber interface {
 }
 
 var errNoSliceProbe = errors.New("host probe cannot read slice memory")
+
+// SliceIOProber is an optional HostProbe capability (internal/hostinfo): the
+// slice's own IO pressure, scoped to lantern.slice rather than host-wide.
+type SliceIOProber interface {
+	SliceIOPressure() (float64, error)
+}
 
 // DeviceResolver is an optional HostProbe capability (internal/hostinfo)
 // resolving the whole block device backing a data directory (ADR-015).
@@ -311,6 +331,7 @@ func (a *Admitter) TryAcquire(repoName string, p core.Profile, repoCap int) (cor
 	psi := a.readPSI()
 	mem := a.readMemUse()
 	dev := a.readDeviceIO()
+	slice := a.readSliceIO()
 	budget := a.liveBudget()
 
 	a.mu.Lock()
@@ -318,7 +339,7 @@ func (a *Admitter) TryAcquire(repoName string, p core.Profile, repoCap int) (cor
 	now := a.now()
 	a.pruneWaitingLocked(now)
 
-	if code, reason := a.checkLocked(repoName, p, repoCap, disk, psi, mem, dev, budget, now); code != "" {
+	if code, reason := a.checkLocked(repoName, p, repoCap, disk, psi, mem, dev, slice, budget, now); code != "" {
 		a.m.denials.WithLabelValues(code).Inc()
 		a.lastDenial, a.lastDenialAt = reason, now
 		// A repo at its own cap isn't competing for shared capacity.
@@ -345,23 +366,24 @@ func (a *Admitter) TryAcquire(repoName string, p core.Profile, repoCap int) (cor
 
 // Denial reason codes, used as the metric label (low cardinality).
 const (
-	reasonMaxRunners     = "max_runners"
-	reasonRepoCap        = "repo_cap"
-	reasonFairShare      = "fair_share"
-	reasonBestFit        = "best_fit_yield"
-	reasonMemoryBudget   = "memory_budget"
-	reasonMemoryInUse    = "memory_in_use"
-	reasonDiskProbe      = "disk_probe"
-	reasonDiskUsed       = "disk_used"
-	reasonDiskFree       = "disk_free"
-	reasonInodes         = "inodes"
-	reasonMemoryPressure = "memory_pressure"
-	reasonIOPressure     = "io_pressure"
-	reasonDeviceIOBusy   = "device_io_busy"
-	reasonCPUPressure    = "cpu_pressure"
+	reasonMaxRunners      = "max_runners"
+	reasonRepoCap         = "repo_cap"
+	reasonFairShare       = "fair_share"
+	reasonBestFit         = "best_fit_yield"
+	reasonMemoryBudget    = "memory_budget"
+	reasonMemoryInUse     = "memory_in_use"
+	reasonDiskProbe       = "disk_probe"
+	reasonDiskUsed        = "disk_used"
+	reasonDiskFree        = "disk_free"
+	reasonInodes          = "inodes"
+	reasonMemoryPressure  = "memory_pressure"
+	reasonIOPressure      = "io_pressure"
+	reasonDeviceIOBusy    = "device_io_busy"
+	reasonSliceIOPressure = "slice_io_pressure"
+	reasonCPUPressure     = "cpu_pressure"
 )
 
-func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk diskReading, psi psiReading, mem memReading, dev deviceReading, budget int64, now time.Time) (code, reason string) {
+func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk diskReading, psi psiReading, mem memReading, dev deviceReading, slice sliceIOReading, budget int64, now time.Time) (code, reason string) {
 	l := a.limits
 	if len(a.tickets) >= l.MaxRunners {
 		return reasonMaxRunners, fmt.Sprintf("max runners %d reached", l.MaxRunners)
@@ -420,6 +442,13 @@ func (a *Admitter) checkLocked(repo string, p core.Profile, repoCap int, disk di
 		}
 	case psi.err == nil && l.MaxIOPressure > 0 && psi.v.IO > l.MaxIOPressure:
 		return reasonIOPressure, fmt.Sprintf("io pressure %.1f > %g", psi.v.IO, l.MaxIOPressure)
+	}
+	// Thrash guard: the device can look fine (busy% under its gate) while
+	// jobs refault each other's page cache out of a too-small slice. Their
+	// own IO pressure is the only signal that sees that, so it is checked
+	// independently of which device gate above applied.
+	if slice.err == nil && l.MaxSliceIOPressure > 0 && slice.v > l.MaxSliceIOPressure {
+		return reasonSliceIOPressure, fmt.Sprintf("slice io pressure %.1f > %g (avg60)", slice.v, l.MaxSliceIOPressure)
 	}
 	if code, reason := a.checkBestFitLocked(repo, p.MemoryReserve, now); code != "" {
 		return code, reason
@@ -757,6 +786,37 @@ func (a *Admitter) readPSI() psiReading {
 	return a.psi
 }
 
+// readSliceIO caches the slice's avg60 IO pressure like readPSI: at most one
+// probe per ProbeTTL. A probe without the capability, or a failed read (no
+// slice configured yet, or no cgroup v2 io.pressure), reads as an error and
+// is skipped, never blocking admission; the transition is logged once.
+func (a *Admitter) readSliceIO() sliceIOReading {
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	now := a.now()
+	if !a.sliceIO.at.IsZero() && now.Sub(a.sliceIO.at) < a.opts.ProbeTTL {
+		return a.sliceIO
+	}
+	sp, ok := a.probe.(SliceIOProber)
+	if !ok {
+		a.sliceIO = sliceIOReading{at: now, err: errNoSliceProbe}
+		return a.sliceIO
+	}
+	v, err := sp.SliceIOPressure()
+	a.sliceIO = sliceIOReading{at: now, v: v, err: err}
+	switch {
+	case err != nil && !a.sliceFailed:
+		a.log.Warn("slice IO pressure unavailable; thrash gate skipped", "err", err)
+	case err == nil && a.sliceFailed:
+		a.log.Info("slice IO pressure available again")
+	}
+	a.sliceFailed = err != nil
+	if err == nil {
+		a.m.sliceIOAvg60.Set(v)
+	}
+	return a.sliceIO
+}
+
 func (a *Admitter) readMemUse() memReading {
 	a.probeMu.Lock()
 	defer a.probeMu.Unlock()
@@ -833,6 +893,7 @@ type metrics struct {
 	diskUsed       prometheus.Gauge
 	psi            *prometheus.GaugeVec
 	deviceIOBusy   prometheus.Gauge
+	sliceIOAvg60   prometheus.Gauge
 	starvationWait *prometheus.GaugeVec
 }
 
@@ -870,6 +931,10 @@ func newMetrics() metrics {
 			Namespace: "lantern", Name: "device_io_busy_percent",
 			Help: "Live I/O busy percentage of the resolved whole block device backing DataDir (ADR-015); 0 when unresolved.",
 		}),
+		sliceIOAvg60: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "lantern", Name: "slice_io_pressure_some_avg60",
+			Help: "Lantern slice's own avg60 \"some\" IO pressure (its io.pressure); admission holds new jobs above maxSliceIOPressure.",
+		}),
 		starvationWait: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: "lantern", Name: "admission_starvation_wait_seconds",
 			Help: "How long a repo has been continuously denied admission (ADR-016); 0 once admitted.",
@@ -879,7 +944,7 @@ func newMetrics() metrics {
 
 func (m metrics) register(r prometheus.Registerer) error {
 	for _, c := range []prometheus.Collector{
-		m.denials, m.reserved, m.inUse, m.floor, m.ceiling, m.diskUsed, m.psi, m.deviceIOBusy, m.starvationWait,
+		m.denials, m.reserved, m.inUse, m.floor, m.ceiling, m.diskUsed, m.psi, m.deviceIOBusy, m.sliceIOAvg60, m.starvationWait,
 	} {
 		if err := r.Register(c); err != nil {
 			return err

@@ -91,6 +91,12 @@ type Resources struct {
 	// Falls back to MaxIOPressure (host-wide PSI) when the device cannot be
 	// resolved (network filesystem, exotic device-mapper topology, ...).
 	MaxDeviceIOBusyPercent float64 `json:"maxDeviceIOBusyPercent,omitempty"`
+	// MaxSliceIOPressure holds new jobs while lantern.slice's OWN avg60 "some"
+	// IO pressure is above it: the thrash signal that catches memory-induced
+	// page-cache refaults the device busy% gate can miss. Scoped to the slice,
+	// so unrelated host I/O cannot trip it. "" or 0 = default 20; a negative
+	// value disables it.
+	MaxSliceIOPressure float64 `json:"maxSliceIOPressure,omitempty"`
 	// OOMScoreAdj for job containers. Default 800.
 	OOMScoreAdj int `json:"oomScoreAdj,omitempty"`
 	// MaxRunners is the global hard cap on concurrent runners. Default 64.
