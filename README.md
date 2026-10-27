@@ -69,6 +69,62 @@ The **Repositories** list is the entry point into any one repo's Runs / CI jobs 
 
 ![Repositories list](docs/console/screenshots/repositories.png)
 
+## Adding a repository
+
+Onboarding never writes to your repository (no required workflow edits) and never stores a secret unencrypted. There are two ways to do it; both run the same preflight checks.
+
+### Option A: the console wizard
+
+1. **Link** — paste the repository URL and a GitHub token. Nothing is saved yet: this runs a dry-run check with the token held in memory. The right-hand panel walks you through creating a fine-grained token with exactly the permissions Lantern needs (Administration: read/write, Actions: read, Contents: read, Variables: read/write if you'll use cutover — never more).
+
+   ![Add a repository: link and token, with the GitHub token guide](docs/console/screenshots/repo-new-link.png)
+
+2. **Verify** — every precondition, in order, with a `Fix:` on anything that's red before you can continue.
+
+   ![Verify access: all checks passed](docs/console/screenshots/repo-new-verify.png)
+
+3. **Choose CI jobs** — every job Lantern found, grouped by workflow. Lantern-compatible ones are ticked; a job that needs GitHub-hosted runners can't be. Decide what happens to a job added to a workflow later (run it automatically, or wait until you tick it).
+
+   ![Choose which CI jobs Lantern runs](docs/console/screenshots/repo-new-jobs.png)
+
+4. **Review and save** — the whole resulting spec in one place, then **Save and start** (or **Save, start later** to leave it suspended).
+
+   ![Review and save](docs/console/screenshots/repo-new-review.png)
+
+### Option B: the CLI
+
+```bash
+# 1. Store a credential (fine-grained PAT; same permissions as the wizard above)
+lanternctl creds set myrepo-pat --pat-stdin < token.txt && shred -u token.txt
+
+# 2. Generate a starter spec and edit it (labels, profile, cache size, ...)
+lanternctl init repo myrepo --github acme/myrepo --credential myrepo-pat \
+    --labels self-hosted,myrepo-ci > myrepo.yaml
+
+# 3. Apply it — this stores the resource and runs preflight immediately
+lanternctl apply -f myrepo.yaml
+
+# 4. Watch it go Ready (every condition, each with a Fix: when it's red)
+lanternctl describe repo myrepo
+```
+
+**If your workflows already use self-hosted labels** (`runs-on: [self-hosted, myrepo-ci]`), that's it — jobs start landing on Lantern as soon as the repository is `Ready`.
+
+**If they're on GitHub-hosted runners** (`runs-on: ubuntu-latest`), change that one line per job:
+
+```yaml
+runs-on: ${{ fromJSON(vars.LANTERN_RUNNER || '["ubuntu-latest"]') }}
+```
+
+Merging this changes nothing until you flip the switch:
+
+```bash
+lanternctl cutover myrepo     # jobs move to Lantern from the next run
+lanternctl rollback myrepo    # back to ubuntu-latest, any time
+```
+
+Full permission tables, the complete YAML reference (warm pools, per-job selection, canary modes), and the `describe` condition-by-condition guide are in [docs/onboarding.md](docs/onboarding.md).
+
 ## Architecture
 
 ```mermaid
