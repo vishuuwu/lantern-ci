@@ -45,6 +45,30 @@ These flags make the install production-ready (each is optional and idempotent):
 | `--with-mirror` | Adds a Docker Hub pull-through cache that only the job network can reach. |
 | `--with-firewall` | Adds nftables egress rules: jobs reach the internet and DNS, but not your LAN, cloud metadata or host ports. |
 
+## Console
+
+A read-only-by-default web console ships with `lanternd` (no build step, no extra install). It binds to `127.0.0.1` only; reach it locally or over an SSH tunnel (`ssh -L 9480:127.0.0.1:9480 user@host`), then `lanternctl ui key` for the sign-in key.
+
+**Overview** — budget, pressure and what needs attention, at a glance:
+
+![Lantern console overview](docs/console/screenshots/overview.png)
+
+**Runs**, grouped by PR / branch / scheduled → commit → workflow run → job, not a flat job list. A run with a single job collapses into one row (its workflow name stands in for the job name); a run with several jobs gets one divider row above them:
+
+![Runs tab, grouped by PR and commit](docs/console/screenshots/runs.png)
+
+A plain push to a branch groups the same way, and jobs not yet linked to a resolved run (still loading commit/PR context) fall into a flat fallback table underneath, next to recent events:
+
+![Runs tab for a branch push, with events](docs/console/screenshots/runs-branch.png)
+
+**Runners**, live containers across every repository:
+
+![Live runners](docs/console/screenshots/runners.png)
+
+The **Repositories** list is the entry point into any one repo's Runs / CI jobs / Checks / Settings tabs:
+
+![Repositories list](docs/console/screenshots/repositories.png)
+
 ## Architecture
 
 ```mermaid
@@ -113,12 +137,44 @@ After install, `lantern` (in `/usr/local/sbin`) is the installed copy of `lanter
 - [docs/security.md](docs/security.md): threat model covering runtimes, fork PRs, secrets and egress.
 - [docs/troubleshooting.md](docs/troubleshooting.md): symptom, then cause, then fix.
 
-## Building from source
+## Developing
+
+Lantern needs a real Linux host with Docker (systemd cgroup driver) to actually run jobs — there's no mocked-out local mode for the daemon itself, but most of the codebase can be built, tested and iterated on anywhere.
+
+**Toolchain:** Go 1.27+, and `shellcheck` for `make lint`. Never run `go mod tidy`; `internal/tools/deps.go` pins dependencies deliberately.
 
 ```bash
-make build        # bin/lanternd, bin/lanternctl (CGO disabled, version from git describe)
-make image        # runner image lantern-runner:local
-make test lint    # go test -race, go vet, shellcheck
-make dist         # dist/lantern-<version>-linux-<arch>.tar.gz (+ .sha256)
-make dist-image   # same, with the runner image embedded (docker save)
+make build       # bin/lanternd, bin/lanternctl (CGO disabled, version from git describe)
+make image       # runner image lantern-runner:local
+make test        # go test -race ./...
+make lint        # go vet + shellcheck
+make e2e         # real docker + a fake GitHub, ~2-3 min; everything it creates
+                 #   is labelled dev.lantern.test=1 and removed afterward
+make dist        # dist/lantern-<version>-linux-<arch>.tar.gz (+ .sha256)
+make dist-image  # same, with the runner image embedded (docker save)
 ```
+
+**Layout**, start here:
+
+| Path | What's there |
+|---|---|
+| `internal/core/core.go` | Every cross-package interface, and which package owns it. Contract changes are additive only, logged in `docs/CONTRACT-CHANGES.md`. |
+| `cmd/lanternd` | Wiring; each component registers its own Prometheus collectors. |
+| `cmd/lanternctl` | The kubectl-style CLI. |
+| `internal/console` | The web console (`internal/console/web/` is plain ES modules, no build step, no bundler). |
+| `internal/controller` | Reconcilers, the scaler pump, exit/breaker handling. |
+| `images/runner` | The job image and its entrypoint phase/exit-code protocol (see `SPEC.md`). |
+| `api/v1alpha1` | The `Repository` CRD-compatible resource. |
+| `deploy/` + `lantern.sh` | Everything the installer renders and manages. |
+
+`PLAN.md` is why Lantern exists; `SPEC.md` is the implementer contract; `DECISIONS.md` is the ADR log — append new decisions, never edit an accepted one.
+
+**Style:** `log/slog`, errors wrapped with `%w`, table-driven tests with `testify`, hermetic fakes over mocking frameworks. A bug fix gets a test that would have caught it.
+
+**Working on the console UI?** Run it against realistic fixture data without a real daemon or GitHub:
+
+```bash
+go run -tags devserver ./internal/console/devserver -addr 127.0.0.1:9480
+```
+
+It prints the sign-in key (`lk_dev`) and serves three fixture repositories with PRs, branch pushes, scheduled runs and live-updating fake jobs — exactly what the screenshots above were taken from. Edit a file under `internal/console/web/`, reload the browser tab; there's no build step in between.
